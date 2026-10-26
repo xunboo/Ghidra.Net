@@ -1522,14 +1522,22 @@ public class DecompilerPipeService
 
         string cleanTarget = address.Trim().ToUpperInvariant();
         if (cleanTarget.StartsWith("0X")) cleanTarget = cleanTarget.Substring(2);
+        ulong? numericTarget = ulong.TryParse(cleanTarget, System.Globalization.NumberStyles.HexNumber, null, out ulong nt) ? nt : null;
+
+        bool Matches(ListingItem item)
+        {
+            if (item.FunctionName.Equals(functionName, StringComparison.OrdinalIgnoreCase)) return true;
+            if (item.Address.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase)) return true;
+            if (numericTarget.HasValue && ulong.TryParse(item.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong ia) && ia == numericTarget.Value) return true;
+            return false;
+        }
 
         foreach (var item in model.ListingLines)
         {
             if (item.IsFunctionHeader)
             {
                 if (capturing) break; // Reached next function
-                if (item.Address.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase) ||
-                    item.FunctionName.Equals(functionName, StringComparison.OrdinalIgnoreCase))
+                if (Matches(item))
                 {
                     capturing = true;
                     continue;
@@ -1546,17 +1554,16 @@ public class DecompilerPipeService
             }
         }
 
-        if (funcLines.Count == 0 && ulong.TryParse(cleanTarget, System.Globalization.NumberStyles.HexNumber, null, out ulong autoAddr))
+        if (funcLines.Count == 0 && numericTarget.HasValue)
         {
-            PeLoaderService.DisassembleRange(model, autoAddr, 100);
+            PeLoaderService.DisassembleRange(model, numericTarget.Value, 200);
             capturing = false;
             foreach (var item in model.ListingLines)
             {
                 if (item.IsFunctionHeader)
                 {
                     if (capturing) break;
-                    if (item.Address.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase) ||
-                        item.FunctionName.Equals(functionName, StringComparison.OrdinalIgnoreCase))
+                    if (Matches(item))
                     {
                         capturing = true;
                         continue;

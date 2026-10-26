@@ -10,5 +10,10 @@
     <Company>Ghidra.NET</Company>
     <Product>Ghidra.NET Reverse Engineering Suite</Product>
     <Copyright>Licensed under the Apache License, Version 2.0</Copyright>
+
+    <!-- Unified Output Directory: GhidraNet\output\$(Configuration)\net10.0 -->
+    <OutputPath>$(MSBuildThisFileDirectory)output\$(Configuration)\net10.0\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
   </PropertyGroup>
 </Project>

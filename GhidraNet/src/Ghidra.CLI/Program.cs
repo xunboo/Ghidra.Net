@@ -10,6 +10,7 @@ using Ghidra.UI;
 using Ghidra.UI.Models;
 using Ghidra.UI.Services;
 using ghidra.program.model.address;
+using Iced.Intel;
 
 namespace Ghidra.CLI;
 
@@ -51,6 +52,14 @@ public static class Program
             case "info":
                 if (args.Length < 2) { PrintError("Usage: ghidra-cli info <binary_path>"); return 1; }
                 return CmdInfo(args[1]);
+
+            case "export":
+            case "export-all":
+            case "dump":
+            case "dump-all":
+                if (args.Length < 2) { PrintError("Usage: ghidra-cli export <binary_path> [output_dir]"); return 1; }
+                string exportOutDir = args.Length > 2 ? args[2] : "code";
+                return CmdExportAll(args[1], exportOutDir);
 
             case "disasm":
             case "disassemble":
@@ -186,6 +195,7 @@ public static class Program
         Console.WriteLine("  info        <binary>                   Display binary format, architecture, sections & IAT");
         Console.WriteLine("  disasm      <binary> [addr] [count]    Disassemble instructions with flow arrows");
         Console.WriteLine("  decompile   <binary> <func|addr>       Decompile target function into C pseudocode");
+        Console.WriteLine("  export      <binary> [out_dir]         Disassemble & decompile all functions into source files");
         Console.WriteLine("  xrefs       <binary> [addr]            Analyze cross-references (callers/callees)");
         Console.WriteLine("  strings     <binary> [min_length]      Extract ASCII & Unicode strings with locations");
         Console.WriteLine("  search      <binary> <hex|text>        Search memory for hex byte sequence or string");
@@ -259,21 +269,39 @@ public static class Program
         var model = LoadProgram(filePath);
         if (model == null) return 1;
 
+        ulong targetAddr = startAddr ?? model.EntryPoint;
+
+        // Ensure instructions at targetAddr are disassembled
+        bool containsTarget = model.ListingLines.Any(l => ulong.TryParse(l.Address, NumberStyles.HexNumber, null, out ulong addr) && addr == targetAddr);
+        if (!containsTarget)
+        {
+            PeLoaderService.DisassembleRange(model, targetAddr, Math.Max(count, 100));
+        }
+
         FlowArrowService.UpdateFlowArrows(model);
 
-        ulong targetAddr = startAddr ?? model.EntryPoint;
         PrintHeader($"Disassembly Listing @ 0x{targetAddr:X16} ({count} instructions)");
 
         int startIndex = -1;
         for (int i = 0; i < model.ListingLines.Count; i++)
         {
-            if (ulong.TryParse(model.ListingLines[i].Address, NumberStyles.HexNumber, null, out ulong addr) && addr >= targetAddr)
+            if (ulong.TryParse(model.ListingLines[i].Address, NumberStyles.HexNumber, null, out ulong addr) && addr == targetAddr)
             {
                 startIndex = i;
                 break;
             }
         }
-
+        if (startIndex < 0)
+        {
+            for (int i = 0; i < model.ListingLines.Count; i++)
+            {
+                if (ulong.TryParse(model.ListingLines[i].Address, NumberStyles.HexNumber, null, out ulong addr) && addr >= targetAddr)
+                {
+                    startIndex = i;
+                    break;
+                }
+            }
+        }
         if (startIndex < 0) startIndex = 0;
 
         Console.WriteLine("  Flow  Address             Bytes               Instruction Operands                       Comments / Tags");
@@ -311,30 +339,297 @@ public static class Program
         if (model == null) return 1;
 
         string funcName = target;
-        string addrStr = $"{model.EntryPoint:X8}";
+        ulong targetAddr = model.EntryPoint;
 
-        if (ulong.TryParse(target.Replace("0x", ""), NumberStyles.HexNumber, null, out ulong targetAddr))
+        string cleanTarget = target.Trim();
+        if (cleanTarget.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            cleanTarget = cleanTarget.Substring(2);
+
+        if (cleanTarget.Equals("main", StringComparison.OrdinalIgnoreCase) ||
+            cleanTarget.Equals("entry", StringComparison.OrdinalIgnoreCase) ||
+            cleanTarget.Equals("entrypoint", StringComparison.OrdinalIgnoreCase))
         {
-            addrStr = $"{targetAddr:X8}";
-            var matchFunc = model.ListingLines.FirstOrDefault(l => l.Address.Equals(addrStr, StringComparison.OrdinalIgnoreCase) && l.IsFunctionHeader);
-            funcName = matchFunc?.FunctionName ?? $"func_{addrStr}";
+            targetAddr = model.EntryPoint;
+            funcName = "main";
+        }
+        else if (ulong.TryParse(cleanTarget, NumberStyles.HexNumber, null, out ulong parsedAddr))
+        {
+            targetAddr = parsedAddr;
+            funcName = (targetAddr == model.EntryPoint) ? "main" : $"sub_{targetAddr:X8}";
+        }
+        else if (cleanTarget.StartsWith("sub_", StringComparison.OrdinalIgnoreCase) &&
+                 ulong.TryParse(cleanTarget.Substring(4), NumberStyles.HexNumber, null, out ulong subAddr))
+        {
+            targetAddr = subAddr;
+            funcName = target;
+        }
+        else if (cleanTarget.StartsWith("func_", StringComparison.OrdinalIgnoreCase) &&
+                 ulong.TryParse(cleanTarget.Substring(5), NumberStyles.HexNumber, null, out ulong fnAddr))
+        {
+            targetAddr = fnAddr;
+            funcName = target;
         }
         else
         {
             var matchHeader = model.ListingLines.FirstOrDefault(l => l.IsFunctionHeader && l.FunctionName.Equals(target, StringComparison.OrdinalIgnoreCase));
-            if (matchHeader != null)
+            if (matchHeader != null && ulong.TryParse(matchHeader.Address, NumberStyles.HexNumber, null, out ulong mhAddr))
             {
-                addrStr = matchHeader.Address;
+                targetAddr = mhAddr;
                 funcName = matchHeader.FunctionName;
             }
         }
 
+        string addrStr = $"{targetAddr:X8}";
         PrintHeader($"Decompiled C Pseudocode: {funcName} @ 0x{addrStr}");
         string cCode = DecompilerPipeService.DecompileFunction(model, funcName, addrStr);
         Console.ForegroundColor = ConsoleColor.Green;
         Console.WriteLine(cCode);
         Console.ResetColor();
 
+        return 0;
+    }
+
+    private record DiscoveredFunction(string Name, ulong Address);
+
+    private static List<DiscoveredFunction> DiscoverFunctions(ProgramModel model)
+    {
+        var result = new List<DiscoveredFunction>();
+        var visited = new HashSet<ulong>();
+
+        var sec = model.FindSection(model.EntryPoint);
+        if (sec == null || sec.Data == null || sec.Data.Length == 0)
+        {
+            result.Add(new DiscoveredFunction("main", model.EntryPoint));
+            return result;
+        }
+
+        var queue = new Queue<ulong>();
+        queue.Enqueue(model.EntryPoint);
+        visited.Add(model.EntryPoint);
+
+        // Also add any exports
+        var expCat = model.SymbolCategories.FirstOrDefault(c => c.Name == "Exports");
+        if (expCat != null)
+        {
+            foreach (var child in expCat.Children)
+            {
+                if (ulong.TryParse(child.Address, NumberStyles.HexNumber, null, out ulong ea) && visited.Add(ea))
+                {
+                    queue.Enqueue(ea);
+                }
+            }
+        }
+
+        int bitness = model.Is64Bit ? 64 : 32;
+
+        while (queue.Count > 0 && visited.Count < 250)
+        {
+            ulong cur = queue.Dequeue();
+            ulong offset = cur - sec.StartAddress;
+            if (offset >= (ulong)sec.Data.Length) continue;
+
+            int sliceLen = Math.Min(16384, sec.Data.Length - (int)offset);
+            byte[] slice = new byte[sliceLen];
+            Array.Copy(sec.Data, (int)offset, slice, 0, sliceLen);
+
+            var reader = new ByteArrayCodeReader(slice);
+            var decoder = Iced.Intel.Decoder.Create(bitness, reader, cur);
+
+            int instrCount = 0;
+            int consecutiveInvalid = 0;
+            while (decoder.IP < cur + (ulong)sliceLen && instrCount < 1000)
+            {
+                ulong ip = decoder.IP;
+                decoder.Decode(out var ins);
+                if (ins.IsInvalid)
+                {
+                    consecutiveInvalid++;
+                    if (consecutiveInvalid > 5) break;
+                    continue;
+                }
+                consecutiveInvalid = 0;
+                instrCount++;
+
+                if (ins.Mnemonic == Mnemonic.Call)
+                {
+                    if (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16)
+                    {
+                        ulong target = ins.NearBranchTarget;
+                        if (target >= sec.StartAddress && target < sec.EndAddress)
+                        {
+                            if (visited.Add(target))
+                            {
+                                queue.Enqueue(target);
+                            }
+                        }
+                    }
+                }
+                if (ins.Mnemonic == Mnemonic.Ret && instrCount > 20) break;
+            }
+        }
+
+        foreach (var addr in visited.OrderBy(a => a))
+        {
+            string name = (addr == model.EntryPoint) ? "main" : $"sub_{addr:X8}";
+            result.Add(new DiscoveredFunction(name, addr));
+        }
+
+        return result;
+    }
+
+    private static (string AsmListing, int InstructionCount) DisassembleFunctionToText(ProgramModel model, ulong funcAddr, string funcName)
+    {
+        var sec = model.FindSection(funcAddr);
+        if (sec == null || sec.Data == null || sec.Data.Length == 0)
+            return ("; Error: Section not found\n", 0);
+
+        int bitness = model.Is64Bit ? 64 : 32;
+        ulong offset = funcAddr - sec.StartAddress;
+        if (offset >= (ulong)sec.Data.Length)
+            return ("; Error: Function address outside section\n", 0);
+
+        int sliceLen = Math.Min(16384, sec.Data.Length - (int)offset);
+        byte[] slice = new byte[sliceLen];
+        Array.Copy(sec.Data, (int)offset, slice, 0, sliceLen);
+
+        var reader = new ByteArrayCodeReader(slice);
+        var decoder = Iced.Intel.Decoder.Create(bitness, reader, funcAddr);
+
+        var formatter = new IntelFormatter();
+        formatter.Options.LeadingZeroes = true;
+        formatter.Options.UppercaseHex = true;
+        formatter.Options.UppercaseAll = true;
+
+        var sb = new StringBuilder();
+        sb.AppendLine("; =============================================================================");
+        sb.AppendLine($"; Function:     {funcName}");
+        sb.AppendLine($"; Address:      0x{funcAddr:X16}");
+        sb.AppendLine($"; Binary:       {model.ProgramName} ({model.Architecture})");
+        sb.AppendLine("; =============================================================================");
+        sb.AppendLine();
+        sb.AppendLine("Address             Bytes               Instruction Operands                       Comments");
+        sb.AppendLine("------------------------------------------------------------------------------------------------");
+
+        var output = new StringOutput();
+        int instrCount = 0;
+        int consecutiveInvalid = 0;
+
+        while (decoder.IP < funcAddr + (ulong)sliceLen && instrCount < 1000)
+        {
+            ulong ip = decoder.IP;
+            int startOffset = (int)(ip - funcAddr);
+            decoder.Decode(out var ins);
+
+            if (ins.IsInvalid)
+            {
+                consecutiveInvalid++;
+                if (consecutiveInvalid > 5) break;
+                byte badByte = (startOffset >= 0 && startOffset < slice.Length) ? slice[startOffset] : (byte)0;
+                string badHex = badByte.ToString("X2");
+                sb.AppendLine($"0x{ip:X16}  {badHex,-18}  DB          0x{badHex,-28}  ; Invalid opcode");
+                instrCount++;
+                continue;
+            }
+            consecutiveInvalid = 0;
+            instrCount++;
+
+            int instrLen = ins.Length;
+            var byteSb = new StringBuilder();
+            for (int k = 0; k < instrLen && startOffset + k < slice.Length; k++)
+            {
+                byteSb.Append($"{slice[startOffset + k]:X2} ");
+            }
+
+            output.Reset();
+            formatter.Format(ins, output);
+            string formattedText = output.ToString();
+
+            string mnemonic = ins.Mnemonic.ToString().ToUpperInvariant();
+            string operands = string.Empty;
+            int firstSpace = formattedText.IndexOf(' ');
+            if (firstSpace > 0 && firstSpace < formattedText.Length - 1)
+            {
+                operands = formattedText.Substring(firstSpace + 1).Trim();
+            }
+
+            string comment = "";
+            if (ins.Mnemonic == Mnemonic.Call && (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16))
+            {
+                ulong tgt = ins.NearBranchTarget;
+                string tgtName = (tgt == model.EntryPoint) ? "main" : $"sub_{tgt:X8}";
+                comment = $"; Call {tgtName}";
+            }
+
+            sb.AppendLine($"0x{ip:X16}  {byteSb.ToString().TrimEnd(),-18}  {mnemonic,-10}  {operands,-30}  {comment}");
+
+            if (ins.Mnemonic == Mnemonic.Ret && instrCount > 1)
+            {
+                break;
+            }
+        }
+
+        return (sb.ToString(), instrCount);
+    }
+
+    private static int CmdExportAll(string filePath, string outDir)
+    {
+        var model = LoadProgram(filePath);
+        if (model == null) return 1;
+
+        if (!Directory.Exists(outDir))
+        {
+            Directory.CreateDirectory(outDir);
+        }
+
+        PrintHeader($"Batch Disassembly & Decompilation: {model.ProgramName} -> {outDir}");
+
+        var functions = DiscoverFunctions(model);
+        Console.WriteLine($"Discovered {functions.Count} function(s) to disassemble and decompile.\n");
+
+        var summaryLines = new List<string>
+        {
+            $"# Disassembly and Decompilation Summary: {model.ProgramName}",
+            $"- **Architecture**: {model.Architecture}",
+            $"- **Image Base**: 0x{model.ImageBase:X16}",
+            $"- **Entry Point**: 0x{model.EntryPoint:X16}",
+            $"- **Total Discovered Functions**: {functions.Count}",
+            "",
+            "| Function Name | Entry Address | Instructions | Source Files |",
+            "| :--- | :--- | :--- | :--- |"
+        };
+
+        for (int i = 0; i < functions.Count; i++)
+        {
+            var fn = functions[i];
+            string addrStr = $"{fn.Address:X8}";
+            string name = fn.Name;
+
+            Console.Write($"[{i + 1,3}/{functions.Count}] Processing {name,-16} @ 0x{fn.Address:X16} ... ");
+
+            // 1. Disassemble function
+            var (asmListing, instrCount) = DisassembleFunctionToText(model, fn.Address, name);
+
+            // 2. Decompile function
+            string cCode = DecompilerPipeService.DecompileFunction(model, name, addrStr);
+
+            // 3. Write files
+            string asmPath = Path.Combine(outDir, $"{name}.asm");
+            string cPath = Path.Combine(outDir, $"{name}.c");
+
+            File.WriteAllText(asmPath, asmListing, Encoding.UTF8);
+            File.WriteAllText(cPath, cCode, Encoding.UTF8);
+
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine($"OK ({instrCount} instrs -> {name}.c, {name}.asm)");
+            Console.ResetColor();
+
+            summaryLines.Add($"| `{name}` | `0x{fn.Address:X16}` | {instrCount} | [`{name}.c`](./{name}.c), [`{name}.asm`](./{name}.asm) |");
+        }
+
+        string summaryPath = Path.Combine(outDir, "summary.md");
+        File.WriteAllLines(summaryPath, summaryLines, Encoding.UTF8);
+
+        PrintSuccess($"Successfully exported {functions.Count} functions to '{outDir}'. Summary written to '{summaryPath}'.");
         return 0;
     }
 
@@ -819,6 +1114,15 @@ public static class Program
 
                     case "info":
                         if (EnsureLoaded(model)) CmdInfo(model!.FilePath);
+                        break;
+
+                    case "export":
+                    case "dump":
+                        if (EnsureLoaded(model))
+                        {
+                            string exportOutDir = parts.Length > 1 ? parts[1] : "code";
+                            CmdExportAll(model!.FilePath, exportOutDir);
+                        }
                         break;
 
                     case "disasm":

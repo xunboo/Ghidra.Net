@@ -24,6 +24,8 @@ Thumbs.db
 /*/build/
 /build/
 /bin/
+/code
+/GhidraNet/output/
 
 **/dist
 
