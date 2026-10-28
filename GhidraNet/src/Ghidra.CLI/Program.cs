@@ -61,6 +61,13 @@ public static class Program
                 string exportOutDir = args.Length > 2 ? args[2] : "code";
                 return CmdExportAll(args[1], exportOutDir);
 
+            case "export-globals":
+            case "globals":
+            case "export-h":
+                if (args.Length < 2) { PrintError("Usage: ghidra-cli export-globals <binary_path> [out_header.h]"); return 1; }
+                string? globalsOut = args.Length > 2 ? args[2] : null;
+                return CmdExportGlobals(args[1], globalsOut);
+
             case "disasm":
             case "disassemble":
                 if (args.Length < 2) { PrintError("Usage: ghidra-cli disasm <binary_path> [addr_hex] [count]"); return 1; }
@@ -196,6 +203,7 @@ public static class Program
         Console.WriteLine("  disasm      <binary> [addr] [count]    Disassemble instructions with flow arrows");
         Console.WriteLine("  decompile   <binary> <func|addr>       Decompile target function into C pseudocode");
         Console.WriteLine("  export      <binary> [out_dir]         Disassemble & decompile all functions into source files");
+        Console.WriteLine("  export-globals <binary> [out.h]        Export static variables, global data, strings & IAT as C header");
         Console.WriteLine("  xrefs       <binary> [addr]            Analyze cross-references (callers/callees)");
         Console.WriteLine("  strings     <binary> [min_length]      Extract ASCII & Unicode strings with locations");
         Console.WriteLine("  search      <binary> <hex|text>        Search memory for hex byte sequence or string");
@@ -355,7 +363,7 @@ public static class Program
         else if (ulong.TryParse(cleanTarget, NumberStyles.HexNumber, null, out ulong parsedAddr))
         {
             targetAddr = parsedAddr;
-            funcName = (targetAddr == model.EntryPoint) ? "main" : $"sub_{targetAddr:X8}";
+            funcName = (targetAddr == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{targetAddr:X16}" : $"sub_{targetAddr:X8}");
         }
         else if (cleanTarget.StartsWith("sub_", StringComparison.OrdinalIgnoreCase) &&
                  ulong.TryParse(cleanTarget.Substring(4), NumberStyles.HexNumber, null, out ulong subAddr))
@@ -379,7 +387,7 @@ public static class Program
             }
         }
 
-        string addrStr = $"{targetAddr:X8}";
+        string addrStr = model.Is64Bit ? $"{targetAddr:X16}" : $"{targetAddr:X8}";
         PrintHeader($"Decompiled C Pseudocode: {funcName} @ 0x{addrStr}");
         string cCode = DecompilerPipeService.DecompileFunction(model, funcName, addrStr);
         Console.ForegroundColor = ConsoleColor.Green;
@@ -422,13 +430,105 @@ public static class Program
 
         int bitness = model.Is64Bit ? 64 : 32;
 
-        while (queue.Count > 0 && visited.Count < 250)
+        // 1. Pre-scan entire code section for all near-branch CALL targets
+        var fullReader = new ByteArrayCodeReader(sec.Data);
+        var fullDecoder = Iced.Intel.Decoder.Create(bitness, fullReader, sec.StartAddress);
+        while (fullDecoder.IP < sec.EndAddress)
+        {
+            fullDecoder.Decode(out var ins);
+            if (ins.IsInvalid) continue;
+            if (ins.Mnemonic == Mnemonic.Call && (ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16 || ins.Op0Kind == OpKind.NearBranch64))
+            {
+                ulong target = ins.NearBranchTarget;
+                if (target >= sec.StartAddress && target < sec.EndAddress)
+                {
+                    if (visited.Add(target))
+                    {
+                        queue.Enqueue(target);
+                    }
+                }
+            }
+        }
+
+        // 2. Scan .rdata, .data, and all readable sections for pointers into .text (vtables & callbacks)
+        int ptrSize = model.Is64Bit ? 8 : 4;
+        foreach (var dataSec in model.Sections.Where(s => s.Name == ".rdata" || s.Name == ".data" || s.IsReadable))
+        {
+            if (dataSec.Data == null || dataSec.Data.Length < ptrSize) continue;
+            for (int i = 0; i <= dataSec.Data.Length - ptrSize; i += ptrSize)
+            {
+                ulong ptr = model.Is64Bit ? BitConverter.ToUInt64(dataSec.Data, i) : BitConverter.ToUInt32(dataSec.Data, i);
+                if (ptr >= sec.StartAddress && ptr < sec.EndAddress)
+                {
+                    if (visited.Add(ptr))
+                    {
+                        queue.Enqueue(ptr);
+                    }
+                }
+            }
+        }
+
+        // 3. Scan for function prologues or runtime functions (.pdata for x64)
+        if (model.Is64Bit)
+        {
+            var pdataSec = model.Sections.FirstOrDefault(s => s.Name == ".pdata");
+            if (pdataSec != null && pdataSec.Data != null && pdataSec.Data.Length >= 12)
+            {
+                for (int i = 0; i <= pdataSec.Data.Length - 12; i += 12)
+                {
+                    uint beginRva = BitConverter.ToUInt32(pdataSec.Data, i);
+                    ulong funcAddr = model.ImageBase + beginRva;
+                    if (funcAddr >= sec.StartAddress && funcAddr < sec.EndAddress)
+                    {
+                        if (visited.Add(funcAddr))
+                        {
+                            queue.Enqueue(funcAddr);
+                        }
+                    }
+                }
+            }
+
+            // Also scan for standard x64 prologues
+            byte[] textBytes = sec.Data;
+            for (int i = 0; i <= textBytes.Length - 4; i++)
+            {
+                if ((textBytes[i] == 0x48 && textBytes[i + 1] == 0x83 && textBytes[i + 2] == 0xEC) ||
+                    (textBytes[i] == 0x48 && textBytes[i + 1] == 0x89 && (textBytes[i + 2] == 0x5C || textBytes[i + 2] == 0x4C) && textBytes[i + 3] == 0x24) ||
+                    (textBytes[i] == 0x40 && textBytes[i + 1] == 0x55 && textBytes[i + 2] == 0x48 && textBytes[i + 3] == 0x83) ||
+                    (textBytes[i] == 0x55 && textBytes[i + 1] == 0x48 && textBytes[i + 2] == 0x89 && textBytes[i + 3] == 0xE5))
+                {
+                    ulong ptr = sec.StartAddress + (ulong)i;
+                    if (visited.Add(ptr))
+                    {
+                        queue.Enqueue(ptr);
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Standard x86 prologues: 55 8B EC (push ebp; mov ebp, esp)
+            byte[] textBytes = sec.Data;
+            for (int i = 0; i <= textBytes.Length - 3; i++)
+            {
+                if (textBytes[i] == 0x55 && textBytes[i + 1] == 0x8B && textBytes[i + 2] == 0xEC)
+                {
+                    ulong ptr = sec.StartAddress + (ulong)i;
+                    if (visited.Add(ptr))
+                    {
+                        queue.Enqueue(ptr);
+                    }
+                }
+            }
+        }
+
+        while (queue.Count > 0)
         {
             ulong cur = queue.Dequeue();
             ulong offset = cur - sec.StartAddress;
             if (offset >= (ulong)sec.Data.Length) continue;
 
-            int sliceLen = Math.Min(16384, sec.Data.Length - (int)offset);
+            int sliceLen = Math.Min(32768, sec.Data.Length - (int)offset);
             byte[] slice = new byte[sliceLen];
             Array.Copy(sec.Data, (int)offset, slice, 0, sliceLen);
 
@@ -437,7 +537,7 @@ public static class Program
 
             int instrCount = 0;
             int consecutiveInvalid = 0;
-            while (decoder.IP < cur + (ulong)sliceLen && instrCount < 1000)
+            while (decoder.IP < cur + (ulong)sliceLen && instrCount < 5000)
             {
                 ulong ip = decoder.IP;
                 decoder.Decode(out var ins);
@@ -464,20 +564,32 @@ public static class Program
                         }
                     }
                 }
-                if (ins.Mnemonic == Mnemonic.Ret && instrCount > 20) break;
+                if ((ins.Mnemonic == Mnemonic.Ret || ins.Mnemonic == Mnemonic.Retf || ins.Mnemonic == Mnemonic.Jmp) && instrCount > 1)
+                {
+                    int nextOff = (int)(decoder.IP - cur);
+                    if (nextOff < slice.Length)
+                    {
+                        byte b0 = slice[nextOff];
+                        bool isPad = (b0 == 0xCC || b0 == 0x90 ||
+                                     (b0 == 0x0F && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x1F) ||
+                                     (b0 == 0x66 && nextOff + 2 < slice.Length && slice[nextOff + 1] == 0x0F && slice[nextOff + 2] == 0x1F) ||
+                                     (b0 == 0x00 && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x00));
+                        if (isPad) break;
+                    }
+                }
             }
         }
 
         foreach (var addr in visited.OrderBy(a => a))
         {
-            string name = (addr == model.EntryPoint) ? "main" : $"sub_{addr:X8}";
+            string name = (addr == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{addr:X16}" : $"sub_{addr:X8}");
             result.Add(new DiscoveredFunction(name, addr));
         }
 
         return result;
     }
 
-    private static (string AsmListing, int InstructionCount) DisassembleFunctionToText(ProgramModel model, ulong funcAddr, string funcName)
+    private static (string AsmListing, int InstructionCount) DisassembleFunctionToText(ProgramModel model, ulong funcAddr, string funcName, ulong nextFuncAddr = 0)
     {
         var sec = model.FindSection(funcAddr);
         if (sec == null || sec.Data == null || sec.Data.Length == 0)
@@ -488,7 +600,7 @@ public static class Program
         if (offset >= (ulong)sec.Data.Length)
             return ("; Error: Function address outside section\n", 0);
 
-        int sliceLen = Math.Min(16384, sec.Data.Length - (int)offset);
+        int sliceLen = Math.Min(32768, sec.Data.Length - (int)offset);
         byte[] slice = new byte[sliceLen];
         Array.Copy(sec.Data, (int)offset, slice, 0, sliceLen);
 
@@ -503,7 +615,7 @@ public static class Program
         var sb = new StringBuilder();
         sb.AppendLine("; =============================================================================");
         sb.AppendLine($"; Function:     {funcName}");
-        sb.AppendLine($"; Address:      0x{funcAddr:X16}");
+        sb.AppendLine($"; Address:      {(model.Is64Bit ? $"0x{funcAddr:X16}" : $"0x{funcAddr:X8}")}");
         sb.AppendLine($"; Binary:       {model.ProgramName} ({model.Architecture})");
         sb.AppendLine("; =============================================================================");
         sb.AppendLine();
@@ -514,9 +626,15 @@ public static class Program
         int instrCount = 0;
         int consecutiveInvalid = 0;
 
-        while (decoder.IP < funcAddr + (ulong)sliceLen && instrCount < 1000)
+        while (decoder.IP < funcAddr + (ulong)sliceLen && instrCount < 5000)
         {
             ulong ip = decoder.IP;
+            string ipStr = model.Is64Bit ? $"0x{ip:X16}" : $"0x{ip:X8}";
+            if (nextFuncAddr > funcAddr && ip >= nextFuncAddr)
+            {
+                break;
+            }
+
             int startOffset = (int)(ip - funcAddr);
             decoder.Decode(out var ins);
 
@@ -526,7 +644,7 @@ public static class Program
                 if (consecutiveInvalid > 5) break;
                 byte badByte = (startOffset >= 0 && startOffset < slice.Length) ? slice[startOffset] : (byte)0;
                 string badHex = badByte.ToString("X2");
-                sb.AppendLine($"0x{ip:X16}  {badHex,-18}  DB          0x{badHex,-28}  ; Invalid opcode");
+                sb.AppendLine($"{ipStr,-12}  {badHex,-18}  DB          0x{badHex,-28}  ; Invalid opcode");
                 instrCount++;
                 continue;
             }
@@ -556,15 +674,66 @@ public static class Program
             if (ins.Mnemonic == Mnemonic.Call && (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16))
             {
                 ulong tgt = ins.NearBranchTarget;
-                string tgtName = (tgt == model.EntryPoint) ? "main" : $"sub_{tgt:X8}";
+                string tgtHex = model.Is64Bit ? $"sub_{tgt:X16}" : $"sub_{tgt:X8}";
+                string tgtName = (tgt == model.EntryPoint) ? "main" : tgtHex;
                 comment = $"; Call {tgtName}";
             }
 
-            sb.AppendLine($"0x{ip:X16}  {byteSb.ToString().TrimEnd(),-18}  {mnemonic,-10}  {operands,-30}  {comment}");
+            ulong memTarget = 0;
+            bool hasMemTarget = false;
+            if (ins.IsIPRelativeMemoryOperand)
+            {
+                memTarget = ins.IPRelativeMemoryAddress;
+                hasMemTarget = true;
+            }
+            else if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)
+            {
+                memTarget = ins.MemoryDisplacement64;
+                hasMemTarget = true;
+            }
 
-            if (ins.Mnemonic == Mnemonic.Ret && instrCount > 1)
+            if (hasMemTarget)
+            {
+                string targetHex = model.Is64Bit ? $"0x{memTarget:X16}" : $"0x{memTarget:X8}";
+                if (model.IatMap.TryGetValue(memTarget, out var apiName)) comment += $"; -> {apiName}";
+                else if (model.StringMap.TryGetValue(memTarget, out var strVal)) comment += $"; \"{strVal}\"";
+                else comment += $"; [{targetHex}]";
+            }
+
+            for (int k = 0; k < ins.OpCount; k++)
+            {
+                var kind = ins.GetOpKind(k);
+                if (kind == OpKind.Immediate32 || kind == OpKind.Immediate32to64 || kind == OpKind.Immediate64)
+                {
+                    ulong imm = ins.GetImmediate(k);
+                    if (model.StringMap.TryGetValue(imm, out var sVal)) comment += $"; \"{sVal}\"";
+                    else if (model.IatMap.TryGetValue(imm, out var aVal)) comment += $"; -> {aVal}";
+                }
+            }
+
+            if (ins.Mnemonic == Mnemonic.Int3 && instrCount > 1)
             {
                 break;
+            }
+
+            sb.AppendLine($"{ipStr,-12}  {byteSb.ToString().TrimEnd(),-18}  {mnemonic,-10}  {operands,-30}  {comment}");
+
+            if ((ins.Mnemonic == Mnemonic.Ret || ins.Mnemonic == Mnemonic.Retf || ins.Mnemonic == Mnemonic.Jmp) && instrCount > 1)
+            {
+                int nextOff = startOffset + ins.Length;
+                bool isEndOfFunc = (nextFuncAddr > funcAddr && decoder.IP >= nextFuncAddr);
+                if (!isEndOfFunc && nextOff < slice.Length)
+                {
+                    byte b0 = slice[nextOff];
+                    isEndOfFunc = (b0 == 0xCC || b0 == 0x90 ||
+                                  (b0 == 0x0F && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x1F) ||
+                                  (b0 == 0x66 && nextOff + 2 < slice.Length && slice[nextOff + 1] == 0x0F && slice[nextOff + 2] == 0x1F) ||
+                                  (b0 == 0x00 && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x00));
+                }
+                if (isEndOfFunc)
+                {
+                    break;
+                }
             }
         }
 
@@ -598,19 +767,28 @@ public static class Program
             "| :--- | :--- | :--- | :--- |"
         };
 
+        var allCalledSubs = new HashSet<string>();
         for (int i = 0; i < functions.Count; i++)
         {
             var fn = functions[i];
-            string addrStr = $"{fn.Address:X8}";
+            string addrStr = model.Is64Bit ? $"{fn.Address:X16}" : $"{fn.Address:X8}";
             string name = fn.Name;
+            string addrHex = model.Is64Bit ? $"0x{fn.Address:X16}" : $"0x{fn.Address:X8}";
 
-            Console.Write($"[{i + 1,3}/{functions.Count}] Processing {name,-16} @ 0x{fn.Address:X16} ... ");
+            ulong nextAddr = (i + 1 < functions.Count) ? functions[i + 1].Address : 0;
+            Console.Write($"[{i + 1,4}/{functions.Count}] Processing {name,-16} @ {addrHex} ... ");
 
             // 1. Disassemble function
-            var (asmListing, instrCount) = DisassembleFunctionToText(model, fn.Address, name);
+            var (asmListing, instrCount) = DisassembleFunctionToText(model, fn.Address, name, nextAddr);
 
             // 2. Decompile function
-            string cCode = DecompilerPipeService.DecompileFunction(model, name, addrStr);
+            string cCode = DecompilerPipeService.DecompileFunction(model, name, addrStr, nextAddr);
+
+            // Collect called sub_ functions
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(cCode, @"sub_[0-9A-Fa-f]{8,16}"))
+            {
+                allCalledSubs.Add(m.Value);
+            }
 
             // 3. Write files
             string asmPath = Path.Combine(outDir, $"{name}.asm");
@@ -623,14 +801,897 @@ public static class Program
             Console.WriteLine($"OK ({instrCount} instrs -> {name}.c, {name}.asm)");
             Console.ResetColor();
 
-            summaryLines.Add($"| `{name}` | `0x{fn.Address:X16}` | {instrCount} | [`{name}.c`](./{name}.c), [`{name}.asm`](./{name}.asm) |");
+            summaryLines.Add($"| `{name}` | `{addrHex}` | {instrCount} | [`{name}.c`](./{name}.c), [`{name}.asm`](./{name}.asm) |");
         }
+
+        var exportedNames = new HashSet<string>(functions.Select(f => f.Name));
+        var missingStubs = allCalledSubs.Except(exportedNames).OrderBy(s => s).ToList();
+
+        // 4. Generate and Export globals.h and globals.c
+        string headerPath = Path.Combine(outDir, "globals.h");
+        string implPath = Path.Combine(outDir, "globals.c");
+        var (headerContent, implContent, stats) = GenerateGlobalsCode(model, missingStubs);
+        File.WriteAllText(headerPath, headerContent, Encoding.UTF8);
+        File.WriteAllText(implPath, implContent, Encoding.UTF8);
+
+        // 5. Generate stubs.c for external/unexported functions
+        string stubsPath = Path.Combine(outDir, "stubs.c");
+        if (missingStubs.Count > 0)
+        {
+            var stubsSb = new StringBuilder();
+            stubsSb.AppendLine("/*");
+            stubsSb.AppendLine($" * Ghidra.NET Decompiler - External Function Stubs");
+            stubsSb.AppendLine($" * Stubs for {missingStubs.Count} functions referenced by exported code");
+            stubsSb.AppendLine(" */");
+            stubsSb.AppendLine();
+            stubsSb.AppendLine("#include \"globals.h\"");
+            stubsSb.AppendLine();
+            string retType = model.Is64Bit ? "__int64" : "int";
+            foreach (var stub in missingStubs)
+            {
+                stubsSb.AppendLine($"{retType} {stub}() {{ return 0; }}");
+            }
+            File.WriteAllText(stubsPath, stubsSb.ToString(), Encoding.UTF8);
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[Stubs] Generated {missingStubs.Count} function stubs in '{stubsPath}'.");
+            Console.ResetColor();
+        }
+        else if (File.Exists(stubsPath))
+        {
+            File.Delete(stubsPath);
+        }
+
+        // 6. Export Full Raw .data and .rdata Sections
+        ExportRawDataSections(model, outDir);
+
+        // 7. Export Original Resources (.rsrc)
+        ExportResources(filePath, outDir);
+
+        // 8. Generate storm.def and compile storm.lib
+        ExportStormLibrary(model, outDir);
+
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine($"\n[Globals] Exported {stats.DataVarsCount} static variables (.data), {stats.RdataVarsCount} constants (.rdata), {stats.StringsCount} strings, and {stats.IatCount} API imports to '{headerPath}'.");
+        Console.ResetColor();
+
+        summaryLines.Insert(5, $"- **Global Variables & Data Header**: [`globals.h`](./globals.h) ({stats.DataVarsCount} static variables in `.data`, {stats.RdataVarsCount} constants in `.rdata`, {stats.StringsCount} strings, {stats.IatCount} IAT imports)");
+        summaryLines.Insert(6, $"- **Global Variables Implementation**: [`globals.c`](./globals.c)");
+        summaryLines.Insert(7, $"- **Raw Data & Rdata Sections**: [`data_sections.c`](./data_sections.c)");
+        summaryLines.Insert(8, $"- **Resource Section (.rsrc)**: [`resource.res`](./resource.res), [`resource.obj`](./resource.obj)");
 
         string summaryPath = Path.Combine(outDir, "summary.md");
         File.WriteAllLines(summaryPath, summaryLines, Encoding.UTF8);
 
-        PrintSuccess($"Successfully exported {functions.Count} functions to '{outDir}'. Summary written to '{summaryPath}'.");
+        PrintSuccess($"Successfully exported {functions.Count} functions and globals to '{outDir}'. Summary written to '{summaryPath}'.");
         return 0;
+    }
+
+    public record GlobalsStats(int DataVarsCount, int RdataVarsCount, int StringsCount, int IatCount, int FunctionsCount);
+
+    private class VarRef
+    {
+        public ulong Address;
+        public int Size = 4;
+        public int RefCount = 0;
+        public bool IsWrite = false;
+        public string SectionName = "";
+    }
+
+    private static (string Header, string Implementation, GlobalsStats Stats) GenerateGlobalsCode(ProgramModel model, IEnumerable<string>? extraFunctions = null)
+    {
+        var sb = new StringBuilder();
+        var cSb = new StringBuilder();
+
+        sb.AppendLine("/*");
+        sb.AppendLine($" * Ghidra.NET Decompiler - Global Symbols & Static Data Definitions");
+        sb.AppendLine($" * Target Binary: {model.ProgramName}");
+        sb.AppendLine($" * Architecture:  {model.Architecture}");
+        sb.AppendLine($" * Image Base:    {(model.Is64Bit ? $"0x{model.ImageBase:X16}" : $"0x{model.ImageBase:X8}")}");
+        sb.AppendLine($" * Entry Point:   {(model.Is64Bit ? $"0x{model.EntryPoint:X16}" : $"0x{model.EntryPoint:X8}")}");
+        sb.AppendLine($" * Generated:     {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC");
+        sb.AppendLine(" */");
+        sb.AppendLine();
+        sb.AppendLine("#ifndef GLOBALS_H");
+        sb.AppendLine("#define GLOBALS_H");
+        sb.AppendLine();
+        sb.AppendLine("#ifdef __cplusplus");
+        sb.AppendLine("extern \"C\" {");
+        sb.AppendLine("#endif");
+        sb.AppendLine();
+        sb.AppendLine("#include <stdint.h>");
+        sb.AppendLine("#include <stdbool.h>");
+        sb.AppendLine("#include <stddef.h>");
+        sb.AppendLine();
+        sb.AppendLine("#ifdef _WIN32");
+        sb.AppendLine("#define WIN32_LEAN_AND_MEAN");
+        sb.AppendLine("#include <windows.h>");
+        sb.AppendLine("#include <shellapi.h>");
+        sb.AppendLine("#include <shlobj.h>");
+        sb.AppendLine("#include <winver.h>");
+        sb.AppendLine("#include <imm.h>");
+        sb.AppendLine("#endif");
+        sb.AppendLine();
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine("// Primitive Types & Reverse Engineering Shorthands");
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine("#ifndef _GHIDRA_TYPES_DEFINED");
+        sb.AppendLine("#define _GHIDRA_TYPES_DEFINED");
+        sb.AppendLine("typedef uint8_t   byte;");
+        sb.AppendLine("typedef uint16_t  word;");
+        sb.AppendLine("typedef uint32_t  dword;");
+        sb.AppendLine("typedef uint64_t  qword;");
+        sb.AppendLine("typedef uint8_t   uchar;");
+        sb.AppendLine("typedef uint16_t  ushort;");
+        sb.AppendLine("typedef uint32_t  uint;");
+        sb.AppendLine("typedef uint64_t  ulonglong;");
+        sb.AppendLine("typedef int8_t    sbyte;");
+        sb.AppendLine("typedef int16_t   sword;");
+        sb.AppendLine("typedef int32_t   sdword;");
+        sb.AppendLine("typedef int64_t   sqword;");
+        sb.AppendLine("#endif");
+        sb.AppendLine();
+        sb.AppendLine("// Dual-mode declaration / definition macro");
+        sb.AppendLine("#ifdef GLOBALS_IMPLEMENTATION");
+        sb.AppendLine("#define GLOBAL_VAR(type, name, init) type name = init");
+        sb.AppendLine("#define GLOBAL_CONST(type, name, init) const type name = init");
+        sb.AppendLine("#define GLOBAL_ARRAY(type, name, size, init) type name[size] = init");
+        sb.AppendLine("#else");
+        sb.AppendLine("#define GLOBAL_VAR(type, name, init) extern type name");
+        sb.AppendLine("#define GLOBAL_CONST(type, name, init) extern const type name");
+        sb.AppendLine("#define GLOBAL_ARRAY(type, name, size, init) extern type name[size]");
+        sb.AppendLine("#endif");
+        sb.AppendLine();
+        sb.AppendLine("// Direct absolute memory dereference macros");
+        sb.AppendLine("#define MEM_BYTE(addr)  (*(volatile uint8_t*)((uintptr_t)(addr)))");
+        sb.AppendLine("#define MEM_WORD(addr)  (*(volatile uint16_t*)((uintptr_t)(addr)))");
+        sb.AppendLine("#define MEM_DWORD(addr) (*(volatile uint32_t*)((uintptr_t)(addr)))");
+        sb.AppendLine("#define MEM_QWORD(addr) (*(volatile uint64_t*)((uintptr_t)(addr)))");
+        sb.AppendLine();
+        sb.AppendLine("// CPU Architecture Registers Context");
+        if (model.Is64Bit)
+        {
+            sb.AppendLine("GLOBAL_VAR(int64_t, RAX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RCX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RDX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RBX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RSP, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RBP, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RSI, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, RDI, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R8, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R9, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R10, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R11, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R12, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R13, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R14, 0);");
+            sb.AppendLine("GLOBAL_VAR(int64_t, R15, 0);");
+            sb.AppendLine("#define EAX (*(int32_t*)&RAX)");
+            sb.AppendLine("#define ECX (*(int32_t*)&RCX)");
+            sb.AppendLine("#define EDX (*(int32_t*)&RDX)");
+            sb.AppendLine("#define EBX (*(int32_t*)&RBX)");
+            sb.AppendLine("#define ESP (*(int32_t*)&RSP)");
+            sb.AppendLine("#define EBP (*(int32_t*)&RBP)");
+            sb.AppendLine("#define ESI (*(int32_t*)&RSI)");
+            sb.AppendLine("#define EDI (*(int32_t*)&RDI)");
+        }
+        else
+        {
+            sb.AppendLine("GLOBAL_VAR(int, EAX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, ECX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, EDX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, EBX, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, ESP, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, EBP, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, ESI, 0);");
+            sb.AppendLine("GLOBAL_VAR(int, EDI, 0);");
+        }
+        sb.AppendLine();
+        sb.AppendLine("// Full raw section buffers (.rdata, .data, .bss)");
+        sb.AppendLine("extern const unsigned char raw_section_rdata[];");
+        sb.AppendLine("extern unsigned char raw_section_data[];");
+        sb.AppendLine("extern unsigned char raw_section_bss[];");
+        sb.AppendLine();
+
+        // 1. Memory Sections
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine("// Memory Sections");
+        sb.AppendLine("// =============================================================================");
+        foreach (var sec in model.Sections)
+        {
+            string startHex = model.Is64Bit ? $"0x{sec.StartAddress:X16}" : $"0x{sec.StartAddress:X8}";
+            string endHex = model.Is64Bit ? $"0x{sec.EndAddress:X16}" : $"0x{sec.EndAddress:X8}";
+            sb.AppendLine($"// {sec.Name,-10} : {startHex} - {endHex} (Size: 0x{sec.Size:X}, Perms: {sec.Permissions})");
+        }
+        sb.AppendLine();
+
+        // 2. Discovered Functions
+        var functions = DiscoverFunctions(model);
+        string retType = model.Is64Bit ? "__int64" : "int";
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine($"// Discovered Function Prototypes ({functions.Count} functions)");
+        sb.AppendLine("// =============================================================================");
+        foreach (var fn in functions)
+        {
+            if (fn.Name == "main")
+            {
+                sb.AppendLine("int main(int argc, char** argv);");
+            }
+            else
+            {
+                sb.AppendLine($"{retType} {fn.Name}();");
+            }
+        }
+        if (extraFunctions != null)
+        {
+            foreach (var fn in extraFunctions)
+            {
+                sb.AppendLine($"{retType} {fn}();");
+            }
+        }
+        sb.AppendLine();
+
+        // 3. IAT (Import Address Table)
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine($"// Imported API Functions (IAT: {model.IatMap.Count} entries)");
+        sb.AppendLine("// =============================================================================");
+        var iatByDll = model.IatMap.GroupBy(kv => kv.Value.Contains("!") ? kv.Value.Split('!')[0] : "UNKNOWN");
+        string callConv = model.Is64Bit ? "" : "__stdcall ";
+        foreach (var grp in iatByDll.OrderBy(g => g.Key))
+        {
+            sb.AppendLine($"\n// --- {grp.Key} ({grp.Count()} imports) ---");
+            bool isWinSdk = grp.Key.StartsWith("KERNEL32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("USER32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("GDI32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("ADVAPI32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("SHELL32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("IMM32", StringComparison.OrdinalIgnoreCase) ||
+                            grp.Key.StartsWith("VERSION", StringComparison.OrdinalIgnoreCase);
+
+            bool isStorm = grp.Key.StartsWith("storm", StringComparison.OrdinalIgnoreCase);
+
+            foreach (var (addr, fullName) in grp.OrderBy(kv => kv.Key))
+            {
+                string fnName = fullName.Contains("!") ? fullName.Split('!')[1] : fullName;
+                string addrHex = model.Is64Bit ? $"0x{addr:X16}" : $"0x{addr:X8}";
+                sb.AppendLine($"// [{addrHex}] {fullName}");
+                if (isStorm)
+                {
+                    sb.AppendLine($"__declspec(dllimport) void* {fnName}();");
+                    sb.AppendLine($"#define IAT_{fnName} {fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X}h {fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X8}h {fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X7}h {fnName}");
+                    sb.AppendLine($"#ifdef {fnName}");
+                    sb.AppendLine($"#undef {fnName}");
+                    sb.AppendLine($"#endif");
+                    sb.AppendLine($"#define {fnName} (({retType}(*)()){fnName})");
+                }
+                else
+                {
+                    sb.AppendLine($"typedef void* ({callConv}*pfn_{fnName}_t)();");
+                    sb.AppendLine($"GLOBAL_VAR(pfn_{fnName}_t, pfn_{fnName}, NULL);");
+                    sb.AppendLine($"#define IAT_{fnName} pfn_{fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X}h pfn_{fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X8}h pfn_{fnName}");
+                    sb.AppendLine($"#define PTR_{addr:X7}h pfn_{fnName}");
+                    if (isWinSdk && !fnName.StartsWith("Ordinal_", StringComparison.OrdinalIgnoreCase) && !fnName.StartsWith("Interlocked", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sb.AppendLine($"#ifdef {fnName}");
+                        sb.AppendLine($"#undef {fnName}");
+                        sb.AppendLine($"#endif");
+                        sb.AppendLine($"#define {fnName} (({retType}(*)()){fnName})");
+                    }
+                    else
+                    {
+                        sb.AppendLine($"#ifdef {fnName}");
+                        sb.AppendLine($"#undef {fnName}");
+                        sb.AppendLine($"#endif");
+                        sb.AppendLine($"#define {fnName} (({retType}(*)())pfn_{fnName})");
+                    }
+                }
+            }
+        }
+        sb.AppendLine();
+
+        // 4. Strings
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine($"// Defined String Constants ({model.StringMap.Count} strings)");
+        sb.AppendLine("// =============================================================================");
+        foreach (var (addr, rawStr) in model.StringMap.OrderBy(kv => kv.Key))
+        {
+            string escaped = rawStr
+                .Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("\n", "\\n")
+                .Replace("\r", "\\r")
+                .Replace("\t", "\\t");
+            string addrHex = model.Is64Bit ? $"0x{addr:X16}" : $"0x{addr:X8}";
+            sb.AppendLine($"// Address: {addrHex} (Len: {rawStr.Length})");
+            sb.AppendLine($"GLOBAL_CONST(char*, str_{addr:X}, \"{escaped}\");");
+            sb.AppendLine($"#define STR_{addr:X} \"{escaped}\"");
+            sb.AppendLine($"#define STR_{addr:X8} \"{escaped}\"");
+        }
+        sb.AppendLine();
+
+        // 5. Scan .text for Static & Global Variables
+        var textSec = model.Sections.FirstOrDefault(s => s.Name == ".text" || s.IsExecutable);
+        var rdataSec = model.Sections.FirstOrDefault(s => s.Name == ".rdata");
+        var dataSec = model.Sections.FirstOrDefault(s => s.Name == ".data");
+
+        int bitness = model.Is64Bit ? 64 : 32;
+        var varMap = new Dictionary<ulong, VarRef>();
+
+        if (textSec != null && textSec.Data != null && textSec.Data.Length > 0)
+        {
+            var reader = new ByteArrayCodeReader(textSec.Data);
+            var decoder = Iced.Intel.Decoder.Create(bitness, reader, textSec.StartAddress);
+
+            while (decoder.IP < textSec.EndAddress)
+            {
+                decoder.Decode(out var ins);
+                if (ins.IsInvalid) continue;
+
+                ulong disp = 0;
+                bool isMemRef = false;
+                if (ins.IsIPRelativeMemoryOperand)
+                {
+                    disp = ins.IPRelativeMemoryAddress;
+                    isMemRef = true;
+                }
+                else if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)
+                {
+                    disp = ins.MemoryDisplacement64;
+                    isMemRef = true;
+                }
+
+                if (isMemRef)
+                {
+                    var targetSec = model.FindSection(disp);
+                    if (targetSec != null && (targetSec == dataSec || targetSec == rdataSec))
+                    {
+                        if (!model.IatMap.ContainsKey(disp) && !model.StringMap.ContainsKey(disp))
+                        {
+                            if (!varMap.TryGetValue(disp, out var vr))
+                            {
+                                vr = new VarRef { Address = disp, SectionName = targetSec.Name };
+                                varMap[disp] = vr;
+                            }
+                            vr.RefCount++;
+                            int byteSize = ins.MemorySize switch
+                            {
+                                MemorySize.UInt8 or MemorySize.Int8 => 1,
+                                MemorySize.UInt16 or MemorySize.Int16 => 2,
+                                MemorySize.UInt32 or MemorySize.Int32 => 4,
+                                MemorySize.UInt64 or MemorySize.Int64 => 8,
+                                _ => (model.Is64Bit ? 8 : 4)
+                            };
+                            if (byteSize > vr.Size) vr.Size = byteSize;
+                            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory) vr.IsWrite = true;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < ins.OpCount; i++)
+                {
+                    var opKind = ins.GetOpKind(i);
+                    if (opKind == OpKind.Immediate32 || opKind == OpKind.Immediate32to64 || opKind == OpKind.Immediate64)
+                    {
+                        ulong imm = ins.GetImmediate(i);
+                        var targetSec = model.FindSection(imm);
+                        if (targetSec != null && (targetSec == dataSec || targetSec == rdataSec))
+                        {
+                            if (!model.IatMap.ContainsKey(imm) && !model.StringMap.ContainsKey(imm))
+                            {
+                                if (!varMap.TryGetValue(imm, out var vr))
+                                {
+                                    vr = new VarRef { Address = imm, SectionName = targetSec.Name };
+                                    varMap[imm] = vr;
+                                }
+                                vr.RefCount++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        string ReadInitialValue(ulong addr, int size, SectionNode? sec)
+        {
+            if (sec == null || sec.Data == null) return "0";
+            if (addr < sec.StartAddress || addr >= sec.StartAddress + (ulong)sec.Data.Length) return "0";
+            int off = (int)(addr - sec.StartAddress);
+            if (off + size > sec.Data.Length) return "0";
+
+            return size switch
+            {
+                1 => $"0x{sec.Data[off]:X2}",
+                2 => $"0x{BitConverter.ToUInt16(sec.Data, off):X4}",
+                4 => $"0x{BitConverter.ToUInt32(sec.Data, off):X8}",
+                8 => $"0x{BitConverter.ToUInt64(sec.Data, off):X16}ULL",
+                _ => "0"
+            };
+        }
+
+        var dataVars = varMap.Values.Where(v => v.SectionName == ".data").OrderBy(v => v.Address).ToList();
+        var rdataVars = varMap.Values.Where(v => v.SectionName == ".rdata").OrderBy(v => v.Address).ToList();
+
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine($"// Read-Write Static & Global Variables (.data: {dataVars.Count} variables)");
+        sb.AppendLine("// =============================================================================");
+        foreach (var v in dataVars)
+        {
+            string typeName = v.Size switch { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", 8 => "uint64_t", _ => (model.Is64Bit ? "uint64_t" : "uint32_t") };
+            string prefix = v.Size switch { 1 => "byte", 2 => "word", 4 => "dword", 8 => "qword", _ => (model.Is64Bit ? "qword" : "dword") };
+            string addrHex = model.Is64Bit ? $"{v.Address:X16}" : $"{v.Address:X8}";
+            string varName = $"{prefix}_{addrHex}";
+            string initVal = ReadInitialValue(v.Address, v.Size, dataSec);
+            string rwNote = v.IsWrite ? "Read/Write" : "Read";
+
+            sb.AppendLine($"// [0x{addrHex}] Size: {v.Size} bytes | Refs: {v.RefCount} ({rwNote})");
+            sb.AppendLine($"GLOBAL_VAR({typeName}, {varName}, {initVal});");
+            sb.AppendLine($"#define g_{v.Address:X} {varName}");
+            sb.AppendLine($"#define g_{v.Address:X8} {varName}");
+            sb.AppendLine($"#define ADDR_{v.Address:X} (*(volatile {typeName}*)0x{addrHex})");
+            sb.AppendLine($"#define ADDR_{v.Address:X8} (*(volatile {typeName}*)0x{addrHex})");
+            sb.AppendLine($"#define PTR_{v.Address:X}h {varName}");
+            sb.AppendLine($"#define PTR_{v.Address:X8}h {varName}");
+            sb.AppendLine($"#define PTR_{v.Address:X7}h {varName}");
+            sb.AppendLine($"#define pfn_{v.Address:X} (({retType}(*)()){varName})");
+            sb.AppendLine($"#define pfn_{v.Address:X8} (({retType}(*)()){varName})");
+            sb.AppendLine($"#define pfn_{v.Address:X7} (({retType}(*)()){varName})");
+        }
+        sb.AppendLine();
+
+        sb.AppendLine("// =============================================================================");
+        sb.AppendLine($"// Read-Only Static Data & Constants (.rdata: {rdataVars.Count} constants)");
+        sb.AppendLine("// =============================================================================");
+        foreach (var v in rdataVars)
+        {
+            string typeName = v.Size switch { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", 8 => "uint64_t", _ => (model.Is64Bit ? "uint64_t" : "uint32_t") };
+            string prefix = v.Size switch { 1 => "byte", 2 => "word", 4 => "dword", 8 => "qword", _ => (model.Is64Bit ? "qword" : "dword") };
+            string addrHex = model.Is64Bit ? $"{v.Address:X16}" : $"{v.Address:X8}";
+            string varName = $"{prefix}_{addrHex}";
+            string initVal = ReadInitialValue(v.Address, v.Size, rdataSec);
+
+            sb.AppendLine($"// [0x{addrHex}] Size: {v.Size} bytes | Refs: {v.RefCount} (Constant)");
+            sb.AppendLine($"GLOBAL_CONST({typeName}, {varName}, {initVal});");
+            sb.AppendLine($"#define g_{v.Address:X} {varName}");
+            sb.AppendLine($"#define g_{v.Address:X8} {varName}");
+            sb.AppendLine($"#define ADDR_{v.Address:X} (*(const volatile {typeName}*)0x{addrHex})");
+            sb.AppendLine($"#define ADDR_{v.Address:X8} (*(const volatile {typeName}*)0x{addrHex})");
+            sb.AppendLine($"#define PTR_{v.Address:X}h {varName}");
+            sb.AppendLine($"#define PTR_{v.Address:X8}h {varName}");
+            sb.AppendLine($"#define PTR_{v.Address:X7}h {varName}");
+            sb.AppendLine($"#define pfn_{v.Address:X} (({retType}(*)()){varName})");
+            sb.AppendLine($"#define pfn_{v.Address:X8} (({retType}(*)()){varName})");
+            sb.AppendLine($"#define pfn_{v.Address:X7} (({retType}(*)()){varName})");
+        }
+        sb.AppendLine();
+
+        sb.AppendLine("#ifdef __cplusplus");
+        sb.AppendLine("}");
+        sb.AppendLine("#endif");
+        sb.AppendLine();
+        sb.AppendLine("#endif // GLOBALS_H");
+
+        cSb.AppendLine("/*");
+        cSb.AppendLine($" * Ghidra.NET Decompiler - Global Symbols & Static Data Implementation");
+        cSb.AppendLine($" * Program: {model.ProgramName}");
+        cSb.AppendLine(" */");
+        cSb.AppendLine();
+        cSb.AppendLine("#define GLOBALS_IMPLEMENTATION");
+        cSb.AppendLine("#include \"globals.h\"");
+        cSb.AppendLine();
+
+        var stats = new GlobalsStats(dataVars.Count, rdataVars.Count, model.StringMap.Count, model.IatMap.Count, functions.Count);
+        return (sb.ToString(), cSb.ToString(), stats);
+    }
+
+    private static int CmdExportGlobals(string filePath, string? outPath)
+    {
+        var model = LoadProgram(filePath);
+        if (model == null) return 1;
+
+        string targetHeader = outPath ?? Path.Combine("code", "globals.h");
+        PrintHeader($"Exporting Globals & Static Data: {model.ProgramName} -> {targetHeader}");
+
+        var (headerContent, implContent, stats) = GenerateGlobalsCode(model);
+
+        string? dir = Path.GetDirectoryName(targetHeader);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllText(targetHeader, headerContent, Encoding.UTF8);
+
+        string targetImpl = Path.ChangeExtension(targetHeader, ".c");
+        File.WriteAllText(targetImpl, implContent, Encoding.UTF8);
+
+        PrintSuccess($"Exported {stats.DataVarsCount} static variables (.data), {stats.RdataVarsCount} constants (.rdata), {stats.StringsCount} strings, and {stats.IatCount} API imports to '{targetHeader}'.");
+        Console.WriteLine($"[Info] C implementation file generated: '{targetImpl}'");
+        return 0;
+    }
+
+    private static void ExportRawDataSections(ProgramModel model, string outDir)
+    {
+        var dataSec = model.Sections.FirstOrDefault(s => s.Name == ".data");
+        var rdataSec = model.Sections.FirstOrDefault(s => s.Name == ".rdata");
+
+        var sb = new StringBuilder();
+        sb.AppendLine("/*");
+        sb.AppendLine($" * Ghidra.NET Decompiler - Full .data and .rdata Section Raw Images");
+        sb.AppendLine($" * Target Binary: {model.ProgramName}");
+        sb.AppendLine(" */");
+        sb.AppendLine();
+        sb.AppendLine("#include \"globals.h\"");
+        sb.AppendLine();
+
+        if (rdataSec != null && rdataSec.Data != null && rdataSec.Data.Length > 0)
+        {
+            string rdataStart = model.Is64Bit ? $"0x{rdataSec.StartAddress:X16}" : $"0x{rdataSec.StartAddress:X8}";
+            string rdataEnd = model.Is64Bit ? $"0x{rdataSec.EndAddress:X16}" : $"0x{rdataSec.EndAddress:X8}";
+            sb.AppendLine($"// Full .rdata section (Virtual Address: {rdataStart} - {rdataEnd}, Size: {rdataSec.Data.Length} bytes)");
+            sb.AppendLine($"const unsigned char raw_section_rdata[{rdataSec.Data.Length}] = {{");
+            for (int i = 0; i < rdataSec.Data.Length; i++)
+            {
+                if (i % 16 == 0) sb.Append("    ");
+                sb.Append($"0x{rdataSec.Data[i]:X2}");
+                if (i < rdataSec.Data.Length - 1) sb.Append(", ");
+                if (i % 16 == 15 || i == rdataSec.Data.Length - 1) sb.AppendLine();
+            }
+            sb.AppendLine("};");
+            sb.AppendLine();
+        }
+
+        if (dataSec != null && dataSec.Data != null && dataSec.Data.Length > 0)
+        {
+            string dataStart = model.Is64Bit ? $"0x{dataSec.StartAddress:X16}" : $"0x{dataSec.StartAddress:X8}";
+            string dataEnd = model.Is64Bit ? $"0x{dataSec.StartAddress + (ulong)dataSec.Data.Length:X16}" : $"0x{dataSec.StartAddress + (ulong)dataSec.Data.Length:X8}";
+            sb.AppendLine($"// Full initialized .data section (Virtual Address: {dataStart} - {dataEnd}, Size: {dataSec.Data.Length} bytes)");
+            sb.AppendLine($"unsigned char raw_section_data[{dataSec.Data.Length}] = {{");
+            for (int i = 0; i < dataSec.Data.Length; i++)
+            {
+                if (i % 16 == 0) sb.Append("    ");
+                sb.Append($"0x{dataSec.Data[i]:X2}");
+                if (i < dataSec.Data.Length - 1) sb.Append(", ");
+                if (i % 16 == 15 || i == dataSec.Data.Length - 1) sb.AppendLine();
+            }
+            sb.AppendLine("};");
+            sb.AppendLine();
+
+            long bssSize = dataSec.Size > (long)dataSec.Data.Length ? dataSec.Size - (long)dataSec.Data.Length : 0;
+            if (bssSize > 0)
+            {
+                sb.AppendLine($"// Full uninitialized .data BSS section (Size: {bssSize} bytes)");
+                sb.AppendLine($"unsigned char raw_section_bss[{bssSize}];");
+                sb.AppendLine();
+            }
+        }
+
+        string outPath = Path.Combine(outDir, "data_sections.c");
+        File.WriteAllText(outPath, sb.ToString(), Encoding.UTF8);
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine($"[Sections] Exported full raw .data ({dataSec?.Data?.Length ?? 0} B) and .rdata ({rdataSec?.Data?.Length ?? 0} B) to '{outPath}'.");
+        Console.ResetColor();
+    }
+
+    private static string? FindVcTool(string toolName, bool is64Bit)
+    {
+        try
+        {
+            var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "where",
+                Arguments = toolName,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            string? firstLine = p?.StandardOutput.ReadLine();
+            p?.WaitForExit();
+            if (!string.IsNullOrEmpty(firstLine) && File.Exists(firstLine)) return firstLine;
+        }
+        catch { }
+
+        string targetArch = is64Bit ? "x64" : "x86";
+        string[] searchRoots = new[]
+        {
+            @"C:\Program Files\Microsoft Visual Studio",
+            @"C:\Program Files (x86)\Microsoft Visual Studio"
+        };
+
+        foreach (var root in searchRoots)
+        {
+            if (!Directory.Exists(root)) continue;
+            try
+            {
+                var matches = Directory.GetFiles(root, toolName, SearchOption.AllDirectories)
+                    .Where(f => f.Contains($"Hostx64\\{targetArch}") || f.Contains($"Hostx86\\{targetArch}"))
+                    .OrderByDescending(f => f)
+                    .ToList();
+                if (matches.Count > 0) return matches[0];
+
+                var anyMatch = Directory.GetFiles(root, toolName, SearchOption.AllDirectories).FirstOrDefault();
+                if (anyMatch != null) return anyMatch;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static bool ExportResources(string peFilePath, string outDir)
+    {
+        try
+        {
+            using var fs = File.OpenRead(peFilePath);
+            using var reader = new BinaryReader(fs);
+
+            // Read DOS & PE header
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            int peOffset = reader.ReadInt32();
+
+            // Detect PE32 (0x10B) vs PE32+ (0x20B)
+            fs.Seek(peOffset + 4 + 20, SeekOrigin.Begin);
+            ushort magic = reader.ReadUInt16();
+            bool is64 = (magic == 0x20B);
+
+            int dataDirOffset = is64 ? 112 : 96;
+            fs.Seek(peOffset + 4 + 20 + dataDirOffset + 16, SeekOrigin.Begin); // DataDirectory[2] = Resource
+            uint rsrcRva = reader.ReadUInt32();
+            uint rsrcSize = reader.ReadUInt32();
+
+            if (rsrcRva == 0 || rsrcSize == 0) return false;
+
+            fs.Seek(peOffset + 4 + 20, SeekOrigin.Begin);
+            ushort optSize = reader.ReadUInt16();
+            fs.Seek(peOffset + 4 + 20 + optSize, SeekOrigin.Begin);
+
+            uint rsrcRawOffset = 0;
+            uint rsrcVAddr = 0;
+            for (int i = 0; i < 32; i++)
+            {
+                byte[] nameBytes = reader.ReadBytes(8);
+                string secName = Encoding.ASCII.GetString(nameBytes).TrimEnd('\0');
+                uint vSize = reader.ReadUInt32();
+                uint vAddr = reader.ReadUInt32();
+                uint rawSize = reader.ReadUInt32();
+                uint rawOff = reader.ReadUInt32();
+                reader.ReadBytes(16);
+
+                if (secName == ".rsrc" || (vAddr <= rsrcRva && rsrcRva < vAddr + vSize))
+                {
+                    rsrcRawOffset = rawOff;
+                    rsrcVAddr = vAddr;
+                    break;
+                }
+            }
+
+            if (rsrcRawOffset == 0) return false;
+
+            using var resMs = new MemoryStream();
+            using var resWriter = new BinaryWriter(resMs);
+
+            // Standard Win32 RES header (32 bytes)
+            resWriter.Write((uint)0);
+            resWriter.Write((uint)0x20);
+            resWriter.Write((ushort)0xFFFF);
+            resWriter.Write((ushort)0);
+            resWriter.Write((ushort)0xFFFF);
+            resWriter.Write((ushort)0);
+            resWriter.Write((uint)0);
+            resWriter.Write((ushort)0);
+            resWriter.Write((ushort)0);
+            resWriter.Write((uint)0);
+            resWriter.Write((uint)0);
+
+            object ReadNameOrId(uint rawVal)
+            {
+                if ((rawVal & 0x80000000) != 0)
+                {
+                    uint strOff = rsrcRawOffset + (rawVal & 0x7FFFFFFF);
+                    long oldPos = fs.Position;
+                    fs.Seek(strOff, SeekOrigin.Begin);
+                    ushort len = reader.ReadUInt16();
+                    byte[] strBytes = reader.ReadBytes(len * 2);
+                    fs.Seek(oldPos, SeekOrigin.Begin);
+                    return Encoding.Unicode.GetString(strBytes);
+                }
+                return (ushort)rawVal;
+            }
+
+            void Traverse(uint offset, int depth, object typeVal, object nameVal)
+            {
+                fs.Seek(rsrcRawOffset + offset, SeekOrigin.Begin);
+                reader.ReadUInt32();
+                reader.ReadUInt32();
+                reader.ReadUInt16();
+                reader.ReadUInt16();
+                ushort numNamed = reader.ReadUInt16();
+                ushort numId = reader.ReadUInt16();
+
+                var entries = new List<(uint RawId, uint RawOff)>();
+                for (int i = 0; i < numNamed + numId; i++)
+                {
+                    entries.Add((reader.ReadUInt32(), reader.ReadUInt32()));
+                }
+
+                foreach (var e in entries)
+                {
+                    uint subOff = e.RawOff & 0x7FFFFFFF;
+                    if (depth == 0)
+                    {
+                        var t = ReadNameOrId(e.RawId);
+                        Traverse(subOff, depth + 1, t, 0);
+                    }
+                    else if (depth == 1)
+                    {
+                        var n = ReadNameOrId(e.RawId);
+                        Traverse(subOff, depth + 1, typeVal, n);
+                    }
+                    else if (depth == 2)
+                    {
+                        fs.Seek(rsrcRawOffset + subOff, SeekOrigin.Begin);
+                        uint dataRva = reader.ReadUInt32();
+                        uint dataSize = reader.ReadUInt32();
+                        uint codePage = reader.ReadUInt32();
+                        uint reserved = reader.ReadUInt32();
+                        ushort langId = (ushort)e.RawId;
+
+                        uint fileDataOffset = rsrcRawOffset + (dataRva - rsrcVAddr);
+                        long oldPos = fs.Position;
+                        fs.Seek(fileDataOffset, SeekOrigin.Begin);
+                        byte[] dataBytes = reader.ReadBytes((int)dataSize);
+                        fs.Seek(oldPos, SeekOrigin.Begin);
+
+                        using var hdrMs = new MemoryStream();
+                        using var hdrW = new BinaryWriter(hdrMs);
+
+                        if (typeVal is string sType)
+                        {
+                            hdrW.Write(Encoding.Unicode.GetBytes(sType));
+                            hdrW.Write((ushort)0);
+                        }
+                        else
+                        {
+                            hdrW.Write((ushort)0xFFFF);
+                            hdrW.Write((ushort)typeVal);
+                        }
+
+                        if (nameVal is string sName)
+                        {
+                            hdrW.Write(Encoding.Unicode.GetBytes(sName));
+                            hdrW.Write((ushort)0);
+                        }
+                        else
+                        {
+                            hdrW.Write((ushort)0xFFFF);
+                            hdrW.Write((ushort)nameVal);
+                        }
+
+                        while ((hdrMs.Position % 4) != 0) hdrW.Write((byte)0);
+
+                        hdrW.Write((uint)0);
+                        hdrW.Write((ushort)0x1030);
+                        hdrW.Write(langId);
+                        hdrW.Write((uint)0);
+                        hdrW.Write((uint)0);
+
+                        byte[] headerBytes = hdrMs.ToArray();
+                        uint hdrSize = (uint)(8 + headerBytes.Length);
+
+                        resWriter.Write(dataSize);
+                        resWriter.Write(hdrSize);
+                        resWriter.Write(headerBytes);
+                        resWriter.Write(dataBytes);
+                        while ((resMs.Position % 4) != 0) resWriter.Write((byte)0);
+                    }
+                }
+            }
+
+            Traverse(0, 0, 0, 0);
+
+            string resPath = Path.Combine(outDir, "resource.res");
+            File.WriteAllBytes(resPath, resMs.ToArray());
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine($"[Resources] Exported {resMs.Length} bytes to '{resPath}'.");
+            Console.ResetColor();
+
+            // Also convert to resource.obj using cvtres if available
+            string machine = is64 ? "x64" : "x86";
+            string? cvtresPath = FindVcTool("cvtres.exe", is64);
+            if (!string.IsNullOrEmpty(cvtresPath) && File.Exists(cvtresPath))
+            {
+                string objPath = Path.Combine(outDir, "resource.obj");
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = cvtresPath,
+                    Arguments = $"/machine:{machine} /out:\"{objPath}\" \"{resPath}\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                using var p = System.Diagnostics.Process.Start(psi);
+                p?.WaitForExit();
+                if (p?.ExitCode == 0 && File.Exists(objPath))
+                {
+                    Console.ForegroundColor = ConsoleColor.Cyan;
+                    Console.WriteLine($"[Resources] Compiled to '{objPath}' using cvtres.exe ({machine}).");
+                    Console.ResetColor();
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Resources Warning] Could not export resources: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool ExportStormLibrary(ProgramModel model, string outDir)
+    {
+        try
+        {
+            var stormImports = model.IatMap
+                .Where(kv => kv.Value.StartsWith("storm", StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Value.Contains("!") ? kv.Value.Split('!')[1] : kv.Value)
+                .Distinct()
+                .OrderBy(s => s)
+                .ToList();
+
+            if (stormImports.Count == 0) return false;
+
+            var sb = new StringBuilder();
+            sb.AppendLine("LIBRARY storm.dll");
+            sb.AppendLine("EXPORTS");
+            foreach (var fn in stormImports)
+            {
+                if (fn.StartsWith("Ordinal_", StringComparison.OrdinalIgnoreCase))
+                {
+                    string num = fn.Substring("Ordinal_".Length);
+                    sb.AppendLine($"    {fn} @{num} NONAME");
+                }
+                else
+                {
+                    sb.AppendLine($"    {fn}");
+                }
+            }
+
+            string defPath = Path.Combine(outDir, "storm.def");
+            File.WriteAllText(defPath, sb.ToString(), Encoding.UTF8);
+
+            string machine = model.Is64Bit ? "x64" : "x86";
+            string? libTool = FindVcTool("lib.exe", model.Is64Bit);
+            if (!string.IsNullOrEmpty(libTool) && File.Exists(libTool))
+            {
+                string libPath = Path.Combine(outDir, "storm.lib");
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = libTool,
+                    Arguments = $"/def:\"{defPath}\" /machine:{machine} /out:\"{libPath}\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                using var p = System.Diagnostics.Process.Start(psi);
+                p?.WaitForExit();
+                if (p?.ExitCode == 0 && File.Exists(libPath))
+                {
+                    Console.ForegroundColor = ConsoleColor.Cyan;
+                    Console.WriteLine($"[Storm.lib] Generated {stormImports.Count} ordinals to '{libPath}' ({machine}).");
+                    Console.ResetColor();
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Storm Warning] Could not generate storm.lib: {ex.Message}");
+            return false;
+        }
     }
 
     private static int CmdXRefs(string filePath, ulong? targetAddr)
@@ -793,9 +1854,19 @@ public static class Program
                     if (sec != null && sec.Data != null)
                     {
                         ulong offset = patchAddr - sec.StartAddress;
-                        // Seek in raw section if PE raw pointer available
-                        fs.Seek((long)patchAddr, SeekOrigin.Begin);
-                        fs.WriteByte(val);
+                        if (offset < (ulong)sec.Data.Length)
+                        {
+                            sec.Data[(int)offset] = val;
+                        }
+                        if (sec.RawPointer > 0)
+                        {
+                            long fileOffset = (long)sec.RawPointer + (long)offset;
+                            if (fileOffset >= 0 && fileOffset < fs.Length)
+                            {
+                                fs.Seek(fileOffset, SeekOrigin.Begin);
+                                fs.WriteByte(val);
+                            }
+                        }
                     }
                 }
                 PrintSuccess($"Exported patched binary to: {outFile}");
@@ -1043,7 +2114,7 @@ public static class Program
                 for (int i = 0; i < b.Length; i++) model.PatchedBytes[a + (ulong)i] = b[i];
                 Console.WriteLine($"[Patch] Patched {b.Length} byte(s) at 0x{a:X16}");
             },
-            Decompile = fn => DecompilerPipeService.DecompileFunction(model, fn, $"{model.EntryPoint:X8}"),
+            Decompile = fn => DecompilerPipeService.DecompileFunction(model, fn, model.Is64Bit ? $"{model.EntryPoint:X16}" : $"{model.EntryPoint:X8}"),
             Demangle = s => DemanglerService.Demangle(s)
         };
 
@@ -1125,6 +2196,15 @@ public static class Program
                         }
                         break;
 
+                    case "export-globals":
+                    case "globals":
+                        if (EnsureLoaded(model))
+                        {
+                            string? globalsOut = parts.Length > 1 ? parts[1] : null;
+                            CmdExportGlobals(model!.FilePath, globalsOut);
+                        }
+                        break;
+
                     case "disasm":
                     case "u":
                         if (EnsureLoaded(model))
@@ -1139,7 +2219,7 @@ public static class Program
                     case "c":
                         if (EnsureLoaded(model))
                         {
-                            string target = parts.Length > 1 ? parts[1] : $"{model!.EntryPoint:X8}";
+                            string target = parts.Length > 1 ? parts[1] : (model!.Is64Bit ? $"{model!.EntryPoint:X16}" : $"{model!.EntryPoint:X8}");
                             CmdDecompile(model!.FilePath, target);
                         }
                         break;
@@ -1240,7 +2320,7 @@ public static class Program
                             var it = model!.ListingLines.FirstOrDefault(l => ParseHex(l.Address) == _cliDebugger.CurrentInstructionPointer);
                             string mnem = it != null ? $"{it.Instruction,-8} {it.Operands}" : "???";
                             Console.WriteLine($"  Step Over -> 0x{_cliDebugger.CurrentInstructionPointer:X16} | {mnem}");
-                            PrintRegisters();
+                            PrintRegisters(model!);
                         }
                         break;
 
@@ -1251,8 +2331,8 @@ public static class Program
                         {
                             if (_cliDebugger.State == DebuggerState.Inactive) CmdDbgLaunch(model!.FilePath);
                             _cliDebugger.ResumeAsync().GetAwaiter().GetResult();
-                            PrintRegisters();
-                            PrintCallStack();
+                            PrintRegisters(model!);
+                            PrintCallStack(model!);
                         }
                         break;
 
@@ -1361,7 +2441,7 @@ public static class Program
             {
                 for (int i = 0; i < b.Length; i++) model.PatchedBytes[a + (ulong)i] = b[i];
             },
-            Decompile = fn => DecompilerPipeService.DecompileFunction(model, fn, $"{model.EntryPoint:X8}"),
+            Decompile = fn => DecompilerPipeService.DecompileFunction(model, fn, model.Is64Bit ? $"{model.EntryPoint:X16}" : $"{model.EntryPoint:X8}"),
             Demangle = s => DemanglerService.Demangle(s)
         };
 
@@ -1553,8 +2633,8 @@ public static class Program
         Console.WriteLine($"  Status:       {_cliDebugger.State} (Ready for stepping)");
         Console.WriteLine();
 
-        PrintRegisters();
-        PrintCallStack();
+        PrintRegisters(model);
+        PrintCallStack(model);
         return 0;
     }
 
@@ -1579,7 +2659,7 @@ public static class Program
         }
 
         Console.WriteLine();
-        PrintRegisters();
+        PrintRegisters(model);
         return 0;
     }
 
@@ -1595,7 +2675,7 @@ public static class Program
         }
 
         PrintHeader($"CPU Registers: {model.ProgramName}");
-        PrintRegisters();
+        PrintRegisters(model);
         return 0;
     }
 
@@ -1611,7 +2691,7 @@ public static class Program
         }
 
         PrintHeader($"Call Stack Backtrace: {model.ProgramName}");
-        PrintCallStack();
+        PrintCallStack(model);
         return 0;
     }
 
@@ -1628,7 +2708,7 @@ public static class Program
         }
 
         _cliDebugger.SetProgramModel(model);
-        _cliDebugger.ToggleBreakpoint(addr.Value, $"sub_{addr.Value:X8}");
+        _cliDebugger.ToggleBreakpoint(addr.Value, model.Is64Bit ? $"sub_{addr.Value:X16}" : $"sub_{addr.Value:X8}");
 
         PrintHeader("Debugger Breakpoints");
         Console.WriteLine($"  Total Active Breakpoints: {_cliDebugger.Breakpoints.Count}");
@@ -1665,36 +2745,53 @@ public static class Program
         Console.WriteLine("  -----------------------------------------------------------------------------");
         foreach (var row in _cliDebugger.MemoryRows)
         {
-            string tag = row.IsCurrentIP ? " [RIP]" : (row.IsCurrentSP ? " [RSP]" : "      ");
+            string tag = row.IsCurrentIP ? (model.Is64Bit ? " [RIP]" : " [EIP]") : (row.IsCurrentSP ? (model.Is64Bit ? " [RSP]" : " [ESP]") : "      ");
             Console.WriteLine($"  {row.Address}  {row.HexBytes}  {row.Ascii}{tag}");
         }
         Console.WriteLine();
         return 0;
     }
 
-    private static void PrintRegisters()
+    private static void PrintRegisters(ProgramModel? model = null)
     {
+        bool is64 = model?.Is64Bit ?? true;
         Console.ForegroundColor = ConsoleColor.Yellow;
-        Console.WriteLine("[CPU Registers (x86_64)]");
+        Console.WriteLine($"[CPU Registers ({(is64 ? "x86_64" : "x86")})]");
         Console.ResetColor();
 
         var gp = _cliDebugger.Registers.Where(r => r.Category == RegisterCategory.GeneralPurpose || r.Category == RegisterCategory.InstructionPointer).ToList();
+        if (!is64)
+        {
+            gp = gp.Where(r => !r.Name.StartsWith("R8") && !r.Name.StartsWith("R9") &&
+                               !r.Name.StartsWith("R10") && !r.Name.StartsWith("R11") &&
+                               !r.Name.StartsWith("R12") && !r.Name.StartsWith("R13") &&
+                               !r.Name.StartsWith("R14") && !r.Name.StartsWith("R15")).ToList();
+        }
+
         for (int i = 0; i < gp.Count; i += 2)
         {
             var r1 = gp[i];
-            string line = $"  {r1.Name,-6} = {r1.ValueHex} ({r1.ValueDec})";
+            string name1 = (!is64 && r1.Name.StartsWith("R") && r1.Name.Length == 3) ? "E" + r1.Name.Substring(1) : r1.Name;
+            string valHex1 = !is64 ? $"0x{(uint)r1.ValueUlong:X8}" : r1.ValueHex;
+            string valDec1 = !is64 ? ((uint)r1.ValueUlong).ToString() : r1.ValueDec;
+            string line = $"  {name1,-6} = {valHex1} ({valDec1})";
+
             if (i + 1 < gp.Count)
             {
                 var r2 = gp[i + 1];
-                line = $"{line,-45} {r2.Name,-6} = {r2.ValueHex} ({r2.ValueDec})";
+                string name2 = (!is64 && r2.Name.StartsWith("R") && r2.Name.Length == 3) ? "E" + r2.Name.Substring(1) : r2.Name;
+                string valHex2 = !is64 ? $"0x{(uint)r2.ValueUlong:X8}" : r2.ValueHex;
+                string valDec2 = !is64 ? ((uint)r2.ValueUlong).ToString() : r2.ValueDec;
+                line = $"{line,-45} {name2,-6} = {valHex2} ({valDec2})";
             }
             Console.WriteLine(line);
         }
         Console.WriteLine();
     }
 
-    private static void PrintCallStack()
+    private static void PrintCallStack(ProgramModel? model = null)
     {
+        bool is64 = model?.Is64Bit ?? true;
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine("[Call Stack Backtrace]");
         Console.ResetColor();
@@ -1705,9 +2802,10 @@ public static class Program
         }
         else
         {
+            string spName = is64 ? "RSP" : "ESP";
             foreach (var frame in _cliDebugger.CallStack)
             {
-                Console.WriteLine($"  #{frame.FrameIndex:D2}  {frame.InstructionAddress}  {frame.ModuleName}!{frame.FunctionName} (RSP: {frame.StackPointer})");
+                Console.WriteLine($"  #{frame.FrameIndex:D2}  {frame.InstructionAddress}  {frame.ModuleName}!{frame.FunctionName} ({spName}: {frame.StackPointer})");
             }
         }
         Console.WriteLine();

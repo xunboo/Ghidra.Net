@@ -144,7 +144,7 @@ public class PeLoaderService
                 model.Sections.Add(new SectionNode
                 {
                     Name = secName,
-                    AddressRange = $"{startAddr:X8} - {endAddr:X8}",
+                    AddressRange = is64 ? $"{startAddr:X16} - {endAddr:X16}" : $"{startAddr:X8} - {endAddr:X8}",
                     StartAddress = startAddr,
                     EndAddress = endAddr,
                     RawPointer = rPtr,
@@ -307,7 +307,7 @@ public class PeLoaderService
                                 dllNode.Children.Add(new SymbolNode
                                 {
                                     Name = fnName,
-                                    Address = $"{iatAddress:X8}",
+                                    Address = is64 ? $"{iatAddress:X16}" : $"{iatAddress:X8}",
                                     SymbolType = "Import",
                                     Signature = $"{dllName}!{fnName}",
                                     Icon = "→"
@@ -533,7 +533,7 @@ public class PeLoaderService
             ulong curIp = decXRef.IP;
             if (model.FunctionAddresses.Contains(curIp))
             {
-                currentContextFunc = (curIp == model.EntryPoint) ? "main" : $"sub_{curIp:X8}";
+                currentContextFunc = (curIp == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{curIp:X16}" : $"sub_{curIp:X8}");
                 if (model.RenamedSymbols.TryGetValue(currentContextFunc, out var ren)) currentContextFunc = ren;
             }
 
@@ -543,18 +543,28 @@ public class PeLoaderService
             if (ins.Mnemonic == Mnemonic.Call)
             {
                 if (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16)
-                    AddXRef(model, ins.NearBranchTarget, curIp, "CALL", $"{ins.Mnemonic} 0x{ins.NearBranchTarget:X8}", currentContextFunc);
+                {
+                    string tgtHex = model.Is64Bit ? $"0x{ins.NearBranchTarget:X16}" : $"0x{ins.NearBranchTarget:X8}";
+                    AddXRef(model, ins.NearBranchTarget, curIp, "CALL", $"{ins.Mnemonic} {tgtHex}", currentContextFunc);
+                }
                 else if (ins.IsIPRelativeMemoryOperand)
-                    AddXRef(model, ins.IPRelativeMemoryAddress, curIp, "CALL_IAT", $"{ins.Mnemonic} [0x{ins.IPRelativeMemoryAddress:X8}]", currentContextFunc);
+                {
+                    string ipRelHex = model.Is64Bit ? $"0x{ins.IPRelativeMemoryAddress:X16}" : $"0x{ins.IPRelativeMemoryAddress:X8}";
+                    AddXRef(model, ins.IPRelativeMemoryAddress, curIp, "CALL_IAT", $"{ins.Mnemonic} [{ipRelHex}]", currentContextFunc);
+                }
             }
             else if (ins.Mnemonic == Mnemonic.Jmp || (ins.Mnemonic >= Mnemonic.Ja && ins.Mnemonic <= Mnemonic.Js))
             {
                 if (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16)
-                    AddXRef(model, ins.NearBranchTarget, curIp, "JUMP", $"{ins.Mnemonic} 0x{ins.NearBranchTarget:X8}", currentContextFunc);
+                {
+                    string tgtHex = model.Is64Bit ? $"0x{ins.NearBranchTarget:X16}" : $"0x{ins.NearBranchTarget:X8}";
+                    AddXRef(model, ins.NearBranchTarget, curIp, "JUMP", $"{ins.Mnemonic} {tgtHex}", currentContextFunc);
+                }
             }
             else if (ins.IsIPRelativeMemoryOperand)
             {
-                AddXRef(model, ins.IPRelativeMemoryAddress, curIp, "DATA", $"{ins.Mnemonic} [0x{ins.IPRelativeMemoryAddress:X8}]", currentContextFunc);
+                string ipRelHex = model.Is64Bit ? $"0x{ins.IPRelativeMemoryAddress:X16}" : $"0x{ins.IPRelativeMemoryAddress:X8}";
+                AddXRef(model, ins.IPRelativeMemoryAddress, curIp, "DATA", $"{ins.Mnemonic} [{ipRelHex}]", currentContextFunc);
             }
         }
 
@@ -574,23 +584,24 @@ public class PeLoaderService
         while (decoder.IP < model.CodeBaseAddr + (ulong)model.CodeBytes.Length && count < codeSizeLimit)
         {
             ulong ip = decoder.IP;
+            string ipHex = model.Is64Bit ? $"{ip:X16}" : $"{ip:X8}";
 
             // Check if this IP is a function boundary
             if (model.FunctionAddresses.Contains(ip) || ip == model.EntryPoint)
             {
-                string fnName = (ip == model.EntryPoint) ? "EntryPoint (_start)" : $"sub_{ip:X8}";
+                string fnName = (ip == model.EntryPoint) ? "EntryPoint (_start)" : (model.Is64Bit ? $"sub_{ip:X16}" : $"sub_{ip:X8}");
                 if (model.RenamedSymbols.TryGetValue(fnName, out var ren)) fnName = ren;
                 activeFunctionName = fnName;
 
                 string xrefSummary = string.Empty;
                 if (model.XRefs.TryGetValue(ip, out var xlist) && xlist.Count > 0)
                 {
-                    xrefSummary = $" | XREF[{xlist.Count}]: " + string.Join(", ", xlist.Take(3).Select(x => $"{x.FromAddress:X8}({x.RefType.ToLower()})")) + (xlist.Count > 3 ? "..." : "");
+                    xrefSummary = $" | XREF[{xlist.Count}]: " + string.Join(", ", xlist.Take(3).Select(x => $"{(model.Is64Bit ? x.FromAddress.ToString("X16") : x.FromAddress.ToString("X8"))}({x.RefType.ToLower()})")) + (xlist.Count > 3 ? "..." : "");
                 }
 
                 model.ListingLines.Add(new ListingItem
                 {
-                    Address = $"{ip:X8}",
+                    Address = ipHex,
                     Bytes = "",
                     Instruction = "*************************************************",
                     Operands = "",
@@ -608,7 +619,7 @@ public class PeLoaderService
                 byte badByte = (startOffset >= 0 && startOffset < model.CodeBytes.Length) ? model.CodeBytes[startOffset] : (byte)0;
                 model.ListingLines.Add(new ListingItem
                 {
-                    Address = $"{ip:X8}",
+                    Address = ipHex,
                     Bytes = $"{badByte:X2}",
                     Instruction = "DB",
                     Operands = $"0x{badByte:X2}",
@@ -647,21 +658,34 @@ public class PeLoaderService
                 comment = $"; {customComment} ";
             }
 
-            // Resolve RIP-relative memory operand or IAT cross reference
+            // Resolve RIP-relative memory operand or 32-bit absolute displacement
+            ulong memTarget = 0;
+            bool hasMemTarget = false;
             if (instr.IsIPRelativeMemoryOperand)
             {
-                ulong target = instr.IPRelativeMemoryAddress;
-                if (model.IatMap.TryGetValue(target, out var apiName))
+                memTarget = instr.IPRelativeMemoryAddress;
+                hasMemTarget = true;
+            }
+            else if (instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None && instr.MemoryDisplacement64 != 0)
+            {
+                memTarget = instr.MemoryDisplacement64;
+                hasMemTarget = true;
+            }
+
+            if (hasMemTarget)
+            {
+                string targetHex = model.Is64Bit ? $"0x{memTarget:X16}" : $"0x{memTarget:X8}";
+                if (model.IatMap.TryGetValue(memTarget, out var apiName))
                 {
                     comment += $"; -> {apiName}";
                 }
-                else if (model.StringMap.TryGetValue(target, out var strVal))
+                else if (model.StringMap.TryGetValue(memTarget, out var strVal))
                 {
                     comment += $"; \"{strVal}\"";
                 }
                 else
                 {
-                    comment += $"; [0x{target:X8}]";
+                    comment += $"; [{targetHex}]";
                 }
             }
             else if (instr.Mnemonic == Mnemonic.Call)
@@ -669,15 +693,26 @@ public class PeLoaderService
                 if (instr.Op0Kind == OpKind.NearBranch64 || instr.Op0Kind == OpKind.NearBranch32 || instr.Op0Kind == OpKind.NearBranch16)
                 {
                     ulong target = instr.NearBranchTarget;
-                    string targetName = (target == model.EntryPoint) ? "EntryPoint" : $"sub_{target:X8}";
+                    string targetName = (target == model.EntryPoint) ? "EntryPoint" : (model.Is64Bit ? $"sub_{target:X16}" : $"sub_{target:X8}");
                     if (model.RenamedSymbols.TryGetValue(targetName, out var rName)) targetName = rName;
                     comment += $"; Call {targetName}";
                 }
             }
 
+            for (int opIdx = 0; opIdx < instr.OpCount; opIdx++)
+            {
+                var kind = instr.GetOpKind(opIdx);
+                if (kind == OpKind.Immediate32 || kind == OpKind.Immediate32to64 || kind == OpKind.Immediate64)
+                {
+                    ulong imm = instr.GetImmediate(opIdx);
+                    if (model.StringMap.TryGetValue(imm, out var sVal)) comment += $"; \"{sVal}\"";
+                    else if (model.IatMap.TryGetValue(imm, out var aVal)) comment += $"; -> {aVal}";
+                }
+            }
+
             model.ListingLines.Add(new ListingItem
             {
-                Address = $"{ip:X8}",
+                Address = ipHex,
                 Bytes = byteSb.ToString().TrimEnd(),
                 Instruction = mnemonic,
                 Operands = operands,
@@ -693,6 +728,9 @@ public class PeLoaderService
     {
         model.SymbolCategories.Clear();
 
+        string FormatAddr(ulong a) => model.Is64Bit ? $"{a:X16}" : $"{a:X8}";
+        string FormatSubName(ulong a) => (a == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{a:X16}" : $"sub_{a:X8}");
+
         // 1. Functions Group
         var fnGroup = new SymbolNode { Name = "Functions", Icon = "⚡" };
 
@@ -704,7 +742,7 @@ public class PeLoaderService
 
         foreach (var addr in sortedFuncs)
         {
-            string name = (addr == model.EntryPoint) ? "main" : $"sub_{addr:X8}";
+            string name = (addr == model.EntryPoint) ? "main" : FormatSubName(addr);
             if (model.RenamedSymbols.TryGetValue(name, out var ren)) name = ren;
             var expMatch = exportList.FirstOrDefault(e => e.Address == addr);
             if (!string.IsNullOrEmpty(expMatch.Name))
@@ -715,7 +753,7 @@ public class PeLoaderService
             fnGroup.Children.Add(new SymbolNode
             {
                 Name = name,
-                Address = $"{addr:X8}",
+                Address = FormatAddr(addr),
                 SymbolType = "Function",
                 Signature = $"void {name}()",
                 Icon = "ƒ"
@@ -738,7 +776,7 @@ public class PeLoaderService
             expGroup.Children.Add(new SymbolNode
             {
                 Name = exp.Name,
-                Address = $"{exp.Address:X8}",
+                Address = FormatAddr(exp.Address),
                 SymbolType = "Export",
                 Signature = $"export {exp.Name}",
                 Icon = "←"
@@ -788,12 +826,13 @@ public class PeLoaderService
             for (ulong off = 0; off < (ulong)Math.Min(dataSec.Size, 0x100); off += 8)
             {
                 ulong gAddr = dataSec.StartAddress + off;
+                string gAddrStr = FormatAddr(gAddr);
                 globGroup.Children.Add(new SymbolNode
                 {
-                    Name = $"g_data_{gAddr:X8}",
-                    Address = $"{gAddr:X8}",
+                    Name = $"g_data_{gAddrStr}",
+                    Address = gAddrStr,
                     SymbolType = "GlobalData",
-                    Signature = $"void* g_data_{gAddr:X8}",
+                    Signature = $"void* g_data_{gAddrStr}",
                     Icon = "🔹"
                 });
             }
@@ -813,7 +852,7 @@ public class PeLoaderService
             lblGroup.Children.Add(new SymbolNode
             {
                 Name = $"\"{preview}\"",
-                Address = $"{kvp.Key:X8}",
+                Address = FormatAddr(kvp.Key),
                 SymbolType = "Label",
                 Icon = "🏷️"
             });
@@ -832,7 +871,7 @@ public class PeLoaderService
                 bmGroup.Children.Add(new SymbolNode
                 {
                     Name = $"{bm.Description} [{bm.Category}]",
-                    Address = $"{bm.Address:X8}",
+                    Address = FormatAddr(bm.Address),
                     SymbolType = "Bookmark",
                     Icon = bm.Icon
                 });
@@ -942,11 +981,16 @@ public class PeLoaderService
     public static void BuildProgramTree(ProgramModel model)
     {
         model.ProgramTreeNodes.Clear();
+        string baseHex = model.Is64Bit ? $"0x{model.ImageBase:X16}" : $"0x{model.ImageBase:X8}";
+        ulong totalSize = (ulong)model.Sections.Sum(s => s.Size);
+        string endHex = model.Is64Bit ? $"0x{model.ImageBase + totalSize:X16}" : $"0x{model.ImageBase + totalSize:X8}";
+        string hdrEndHex = model.Is64Bit ? $"0x{model.ImageBase + 0x1000:X16}" : $"0x{model.ImageBase + 0x1000:X8}";
+
         var root = new ProgramTreeNode
         {
-            Name = $"{model.ProgramName} (Base: 0x{model.ImageBase:X8})",
+            Name = $"{model.ProgramName} (Base: {baseHex})",
             Icon = "💻",
-            AddressRange = $"0x{model.ImageBase:X8} - 0x{model.ImageBase + (ulong)model.Sections.Sum(s => s.Size):X8}",
+            AddressRange = $"{baseHex} - {endHex}",
             Details = $"{model.Architecture} | {model.Format}"
         };
 
@@ -955,7 +999,7 @@ public class PeLoaderService
         {
             Name = "Headers (DOS & NT)",
             Icon = "📑",
-            AddressRange = $"0x{model.ImageBase:X8} - 0x{model.ImageBase + 0x1000:X8}",
+            AddressRange = $"{baseHex} - {hdrEndHex}",
             StartAddress = model.ImageBase,
             Permissions = "R--",
             SizeInfo = "4.0 KB",
@@ -1193,7 +1237,7 @@ public class PeLoaderService
 
             model.ByteViewerRows.Add(new ByteViewerRow
             {
-                Address = $"{rowAddr:X8}",
+                Address = model.Is64Bit ? $"{rowAddr:X16}" : $"{rowAddr:X8}",
                 Hex0_3 = FormatGroup(0, 4),
                 Hex4_7 = FormatGroup(4, 4),
                 Hex8_B = FormatGroup(8, 4),
@@ -1227,12 +1271,12 @@ public class PeLoaderService
 
             var output = new StringOutput();
             int count = 0;
-            string fnName = $"sub_{targetAddr:X8}";
+            string fnName = (targetAddr == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{targetAddr:X16}" : $"sub_{targetAddr:X8}");
             if (model.RenamedSymbols.TryGetValue(fnName, out var ren)) fnName = ren;
 
             model.ListingLines.Add(new ListingItem
             {
-                Address = $"{targetAddr:X8}",
+                Address = model.Is64Bit ? $"{targetAddr:X16}" : $"{targetAddr:X8}",
                 Bytes = "",
                 Instruction = "*************************************************",
                 Operands = "",
@@ -1244,6 +1288,7 @@ public class PeLoaderService
             while (decoder.IP < targetAddr + (ulong)slice.Length && count < maxInstructions)
             {
                 ulong ip = decoder.IP;
+                string ipHex = model.Is64Bit ? $"{ip:X16}" : $"{ip:X8}";
                 int startOffset = (int)(ip - targetAddr);
                 decoder.Decode(out var instr);
 
@@ -1252,7 +1297,7 @@ public class PeLoaderService
                     byte badByte = (startOffset >= 0 && startOffset < slice.Length) ? slice[startOffset] : (byte)0;
                     model.ListingLines.Add(new ListingItem
                     {
-                        Address = $"{ip:X8}",
+                        Address = ipHex,
                         Bytes = $"{badByte:X2}",
                         Instruction = "DB",
                         Operands = $"0x{badByte:X2}",
@@ -1289,27 +1334,51 @@ public class PeLoaderService
                     comment = $"; {customComment} ";
                 }
 
+                ulong memTarget = 0;
+                bool hasMemTarget = false;
                 if (instr.IsIPRelativeMemoryOperand)
                 {
-                    ulong target = instr.IPRelativeMemoryAddress;
-                    if (model.IatMap.TryGetValue(target, out var apiName)) comment += $"; -> {apiName}";
-                    else if (model.StringMap.TryGetValue(target, out var strVal)) comment += $"; \"{strVal}\"";
-                    else comment += $"; [0x{target:X8}]";
+                    memTarget = instr.IPRelativeMemoryAddress;
+                    hasMemTarget = true;
+                }
+                else if (instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None && instr.MemoryDisplacement64 != 0)
+                {
+                    memTarget = instr.MemoryDisplacement64;
+                    hasMemTarget = true;
+                }
+
+                if (hasMemTarget)
+                {
+                    string targetHex = model.Is64Bit ? $"0x{memTarget:X16}" : $"0x{memTarget:X8}";
+                    if (model.IatMap.TryGetValue(memTarget, out var apiName)) comment += $"; -> {apiName}";
+                    else if (model.StringMap.TryGetValue(memTarget, out var strVal)) comment += $"; \"{strVal}\"";
+                    else comment += $"; [{targetHex}]";
                 }
                 else if (instr.Mnemonic == Mnemonic.Call)
                 {
                     if (instr.Op0Kind == OpKind.NearBranch64 || instr.Op0Kind == OpKind.NearBranch32 || instr.Op0Kind == OpKind.NearBranch16)
                     {
                         ulong target = instr.NearBranchTarget;
-                        string targetName = (target == model.EntryPoint) ? "EntryPoint" : $"sub_{target:X8}";
+                        string targetName = (target == model.EntryPoint) ? "EntryPoint" : (model.Is64Bit ? $"sub_{target:X16}" : $"sub_{target:X8}");
                         if (model.RenamedSymbols.TryGetValue(targetName, out var rName)) targetName = rName;
                         comment += $"; Call {targetName}";
                     }
                 }
 
+                for (int opIdx = 0; opIdx < instr.OpCount; opIdx++)
+                {
+                    var kind = instr.GetOpKind(opIdx);
+                    if (kind == OpKind.Immediate32 || kind == OpKind.Immediate32to64 || kind == OpKind.Immediate64)
+                    {
+                        ulong imm = instr.GetImmediate(opIdx);
+                        if (model.StringMap.TryGetValue(imm, out var sVal)) comment += $"; \"{sVal}\"";
+                        else if (model.IatMap.TryGetValue(imm, out var aVal)) comment += $"; -> {aVal}";
+                    }
+                }
+
                 model.ListingLines.Add(new ListingItem
                 {
-                    Address = $"{ip:X8}",
+                    Address = ipHex,
                     Bytes = byteSb.ToString().TrimEnd(),
                     Instruction = mnemonic,
                     Operands = operands,
@@ -1328,7 +1397,7 @@ public class PeLoaderService
 
             model.ListingLines.Add(new ListingItem
             {
-                Address = $"{targetAddr:X8}",
+                Address = model.Is64Bit ? $"{targetAddr:X16}" : $"{targetAddr:X8}",
                 Bytes = "",
                 Instruction = "*************************************************",
                 Operands = "",
@@ -1341,13 +1410,14 @@ public class PeLoaderService
             ulong curAddr = targetAddr;
             while (curAddr < sec.EndAddress && count < 100)
             {
+                string curHex = model.Is64Bit ? $"{curAddr:X16}" : $"{curAddr:X8}";
                 if (model.StringMap.TryGetValue(curAddr, out var strVal))
                 {
                     byte[] strBytes = Encoding.ASCII.GetBytes(strVal);
                     string hexBytes = string.Join(" ", strBytes.Take(8).Select(b => $"{b:X2}")) + (strBytes.Length > 8 ? " .." : "");
                     model.ListingLines.Add(new ListingItem
                     {
-                        Address = $"{curAddr:X8}",
+                        Address = curHex,
                         Bytes = hexBytes,
                         Instruction = "DS",
                         Operands = $"\"{strVal}\"",
@@ -1365,7 +1435,7 @@ public class PeLoaderService
                         string hexBytes = $"{sec.Data[off]:X2} {sec.Data[off + 1]:X2} {sec.Data[off + 2]:X2} {sec.Data[off + 3]:X2}";
                         model.ListingLines.Add(new ListingItem
                         {
-                            Address = $"{curAddr:X8}",
+                            Address = curHex,
                             Bytes = hexBytes,
                             Instruction = "DD",
                             Operands = $"0x{val:X8}",
@@ -1379,7 +1449,7 @@ public class PeLoaderService
                         byte b = sec.Data[off];
                         model.ListingLines.Add(new ListingItem
                         {
-                            Address = $"{curAddr:X8}",
+                            Address = curHex,
                             Bytes = $"{b:X2}",
                             Instruction = "DB",
                             Operands = $"0x{b:X2}",
@@ -1460,7 +1530,12 @@ public class DecompilerPipeService
         return _nativeDecompileExePath ?? fallback;
     }
 
-    public static string DecompileFunction(ProgramModel model, string functionName, string address, Action<string>? logCallback = null)
+    public static string DecompileFunction(ProgramModel model, string functionName, string address, Action<string>? logCallback)
+    {
+        return DecompileFunction(model, functionName, address, 0, logCallback);
+    }
+
+    public static string DecompileFunction(ProgramModel model, string functionName, string address, ulong nextFuncAddr = 0, Action<string>? logCallback = null)
     {
         string exePath = FindNativeDecompiler();
         if (File.Exists(exePath))
@@ -1492,10 +1567,10 @@ public class DecompilerPipeService
             }
         }
 
-        return GenerateDynamicPseudocode(model, functionName, address);
+        return GenerateDynamicPseudocode(model, functionName, address, nextFuncAddr);
     }
 
-    private static string GenerateDynamicPseudocode(ProgramModel model, string functionName, string address)
+    private static string GenerateDynamicPseudocode(ProgramModel model, string functionName, string address, ulong nextFuncAddr = 0)
     {
         var sb = new StringBuilder();
         sb.AppendLine("/*");
@@ -1504,6 +1579,8 @@ public class DecompilerPipeService
         sb.AppendLine($" * Entry Address: 0x{address}");
         sb.AppendLine($" * Program: {model.ProgramName} ({model.Architecture})");
         sb.AppendLine(" */");
+        sb.AppendLine();
+        sb.AppendLine("#include \"globals.h\"");
         sb.AppendLine();
 
         // 1. Prepend User Defined C Data Structures
@@ -1516,54 +1593,133 @@ public class DecompilerPipeService
             }
         }
 
-        // Extract instructions from ListingLines belonging to this function
         var funcLines = new List<ListingItem>();
-        bool capturing = false;
-
         string cleanTarget = address.Trim().ToUpperInvariant();
         if (cleanTarget.StartsWith("0X")) cleanTarget = cleanTarget.Substring(2);
-        ulong? numericTarget = ulong.TryParse(cleanTarget, System.Globalization.NumberStyles.HexNumber, null, out ulong nt) ? nt : null;
+        ulong numericTarget = ulong.TryParse(cleanTarget, System.Globalization.NumberStyles.HexNumber, null, out ulong nt) ? nt : 0;
 
-        bool Matches(ListingItem item)
+        var sec = model.FindSection(numericTarget);
+        if (sec != null && sec.Data != null && sec.IsExecutable)
         {
-            if (item.FunctionName.Equals(functionName, StringComparison.OrdinalIgnoreCase)) return true;
-            if (item.Address.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase)) return true;
-            if (numericTarget.HasValue && ulong.TryParse(item.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong ia) && ia == numericTarget.Value) return true;
-            return false;
-        }
-
-        foreach (var item in model.ListingLines)
-        {
-            if (item.IsFunctionHeader)
+            int bitness = model.Is64Bit ? 64 : 32;
+            ulong offset = numericTarget - sec.StartAddress;
+            if (offset < (ulong)sec.Data.Length)
             {
-                if (capturing) break; // Reached next function
-                if (Matches(item))
+                int sliceLen = (int)Math.Min(32768, (ulong)sec.Data.Length - offset);
+                byte[] slice = new byte[sliceLen];
+                Array.Copy(sec.Data, (int)offset, slice, 0, sliceLen);
+
+                var reader = new ByteArrayCodeReader(slice);
+                var decoder = Iced.Intel.Decoder.Create(bitness, reader, numericTarget);
+
+                var formatter = new IntelFormatter();
+                formatter.Options.LeadingZeroes = true;
+                formatter.Options.UppercaseHex = true;
+                formatter.Options.UppercaseAll = true;
+                var output = new StringOutput();
+
+                while (decoder.IP < numericTarget + (ulong)sliceLen && funcLines.Count < 5000)
                 {
-                    capturing = true;
-                    continue;
+                    ulong ip = decoder.IP;
+                    if (nextFuncAddr > numericTarget && ip >= nextFuncAddr) break;
+
+                    int startOffset = (int)(ip - numericTarget);
+                    decoder.Decode(out var ins);
+                    if (ins.IsInvalid) break;
+
+                    output.Reset();
+                    formatter.Format(ins, output);
+                    string formattedText = output.ToString();
+
+                    string mnemonic = ins.Mnemonic.ToString().ToUpperInvariant();
+                    string operands = string.Empty;
+                    int firstSpace = formattedText.IndexOf(' ');
+                    if (firstSpace > 0 && firstSpace < formattedText.Length - 1)
+                    {
+                        operands = formattedText.Substring(firstSpace + 1).Trim();
+                    }
+
+                    string comment = "";
+                    if (ins.Mnemonic == Mnemonic.Call && (ins.Op0Kind == OpKind.NearBranch64 || ins.Op0Kind == OpKind.NearBranch32 || ins.Op0Kind == OpKind.NearBranch16))
+                    {
+                        ulong tgt = ins.NearBranchTarget;
+                        string tgtHex = model.Is64Bit ? $"sub_{tgt:X16}" : $"sub_{tgt:X8}";
+                        string tgtName = (tgt == model.EntryPoint) ? "main" : tgtHex;
+                        comment = $"; Call {tgtName}";
+                    }
+
+                    ulong memTarget = 0;
+                    bool hasMemTarget = false;
+                    if (ins.IsIPRelativeMemoryOperand)
+                    {
+                        memTarget = ins.IPRelativeMemoryAddress;
+                        hasMemTarget = true;
+                    }
+                    else if (ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 != 0)
+                    {
+                        memTarget = ins.MemoryDisplacement64;
+                        hasMemTarget = true;
+                    }
+
+                    if (hasMemTarget)
+                    {
+                        string targetHex = model.Is64Bit ? $"0x{memTarget:X16}" : $"0x{memTarget:X8}";
+                        if (model.IatMap.TryGetValue(memTarget, out var apiName)) comment += $"; -> {apiName}";
+                        else if (model.StringMap.TryGetValue(memTarget, out var strVal)) comment += $"; \"{strVal}\"";
+                        else comment += $"; [{targetHex}]";
+                    }
+
+                    for (int opIdx = 0; opIdx < ins.OpCount; opIdx++)
+                    {
+                        var kind = ins.GetOpKind(opIdx);
+                        if (kind == OpKind.Immediate32 || kind == OpKind.Immediate32to64 || kind == OpKind.Immediate64)
+                        {
+                            ulong imm = ins.GetImmediate(opIdx);
+                            if (model.StringMap.TryGetValue(imm, out var sVal)) comment += $"; \"{sVal}\"";
+                            else if (model.IatMap.TryGetValue(imm, out var aVal)) comment += $"; -> {aVal}";
+                        }
+                    }
+
+                    funcLines.Add(new ListingItem
+                    {
+                        Address = $"{ip:X8}",
+                        Bytes = "",
+                        Instruction = mnemonic,
+                        Operands = operands,
+                        Comment = comment.Trim(),
+                        FunctionName = functionName
+                    });
+
+                    if ((ins.Mnemonic == Mnemonic.Ret || ins.Mnemonic == Mnemonic.Retf || ins.Mnemonic == Mnemonic.Jmp) && funcLines.Count > 1)
+                    {
+                        int nextOff = startOffset + ins.Length;
+                        bool isEndOfFunc = (nextFuncAddr > numericTarget && decoder.IP >= nextFuncAddr);
+                        if (!isEndOfFunc && nextOff < slice.Length)
+                        {
+                            byte b0 = slice[nextOff];
+                            isEndOfFunc = (b0 == 0xCC || b0 == 0x90 ||
+                                          (b0 == 0x0F && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x1F) ||
+                                          (b0 == 0x66 && nextOff + 2 < slice.Length && slice[nextOff + 1] == 0x0F && slice[nextOff + 2] == 0x1F) ||
+                                          (b0 == 0x00 && nextOff + 1 < slice.Length && slice[nextOff + 1] == 0x00));
+                        }
+                        if (isEndOfFunc)
+                        {
+                            break;
+                        }
+                    }
                 }
             }
-
-            if (capturing)
-            {
-                funcLines.Add(item);
-                if (item.Instruction == "RET" && funcLines.Count > 1)
-                {
-                    break;
-                }
-            }
         }
-
-        if (funcLines.Count == 0 && numericTarget.HasValue)
+        else
         {
-            PeLoaderService.DisassembleRange(model, numericTarget.Value, 200);
-            capturing = false;
+            // Fallback to ListingLines
+            bool capturing = false;
             foreach (var item in model.ListingLines)
             {
                 if (item.IsFunctionHeader)
                 {
                     if (capturing) break;
-                    if (Matches(item))
+                    if (item.FunctionName.Equals(functionName, StringComparison.OrdinalIgnoreCase) || item.Address.Equals(cleanTarget, StringComparison.OrdinalIgnoreCase))
                     {
                         capturing = true;
                         continue;
@@ -1572,28 +1728,72 @@ public class DecompilerPipeService
                 if (capturing)
                 {
                     funcLines.Add(item);
-                    if (item.Instruction == "RET" && funcLines.Count > 1) break;
                 }
             }
         }
 
         if (funcLines.Count == 0)
         {
+            string fallbackRet = model.Is64Bit ? "__int64" : "int";
             // Fallback template
-            sb.AppendLine($"void {functionName}(void)");
+            sb.AppendLine($"{fallbackRet} {functionName}()");
             sb.AppendLine("{");
             sb.AppendLine($"    // No instructions captured for function at 0x{address}");
-            sb.AppendLine("    return;");
+            sb.AppendLine("    return 0;");
             sb.AppendLine("}");
             return sb.ToString();
         }
 
         // 3. High-Level C Synthesis & AST Lifter
         var declaredVars = new Dictionary<string, string>();
+        string defaultIntType = model.Is64Bit ? "__int64" : "int";
+        declaredVars["iVar0"] = defaultIntType;
+        declaredVars["cVar"] = defaultIntType;
+        declaredVars["dVar"] = defaultIntType;
+        declaredVars["bVar"] = defaultIntType;
+        declaredVars["siVar"] = defaultIntType;
+        declaredVars["diVar"] = defaultIntType;
+        declaredVars["bpVar"] = defaultIntType;
+        declaredVars["spVar"] = defaultIntType;
+        if (model.Is64Bit)
+        {
+            declaredVars["r8Var"] = "__int64";
+            declaredVars["r9Var"] = "__int64";
+            declaredVars["r10Var"] = "__int64";
+            declaredVars["r11Var"] = "__int64";
+            declaredVars["r12Var"] = "__int64";
+            declaredVars["r13Var"] = "__int64";
+            declaredVars["r14Var"] = "__int64";
+            declaredVars["r15Var"] = "__int64";
+        }
         var statements = new List<string>();
+        var labelsUsed = new HashSet<string>();
+        var labelsDefined = new HashSet<string>();
         string lastComparison = "";
         string lastAssignedReg = "";
         bool inConditionBlock = false;
+
+        string SanitizeOperand(string op)
+        {
+            op = op.Trim();
+            if (op.Equals("ah", StringComparison.OrdinalIgnoreCase) ||
+                op.Equals("bh", StringComparison.OrdinalIgnoreCase) ||
+                op.Equals("ch", StringComparison.OrdinalIgnoreCase) ||
+                op.Equals("dh", StringComparison.OrdinalIgnoreCase))
+            {
+                return op;
+            }
+
+            if (op.EndsWith("h", StringComparison.OrdinalIgnoreCase) && !op.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                string hexPart = op.Substring(0, op.Length - 1);
+                if (ulong.TryParse(hexPart, System.Globalization.NumberStyles.HexNumber, null, out _))
+                {
+                    return "0x" + hexPart;
+                }
+            }
+            return op;
+        }
 
         // Check if custom struct is applied to this function address
         string? appliedType = null;
@@ -1606,15 +1806,63 @@ public class DecompilerPipeService
         int varIndex = 1;
         string GetOrAllocVar(string regOrSlot, string defaultType = "int")
         {
-            string clean = regOrSlot.ToLowerInvariant().Replace(" ", "").Replace("[", "").Replace("]", "").Replace("+", "_").Replace("-", "_");
+            string clean = regOrSlot.ToLowerInvariant()
+                .Replace(" ", "")
+                .Replace("[", "")
+                .Replace("]", "")
+                .Replace("+", "_")
+                .Replace("-", "_")
+                .Replace("*", "_")
+                .Replace(":", "_");
+
+            clean = new string(clean.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray()).Trim('_');
+            while (clean.Contains("__")) clean = clean.Replace("__", "_");
+
             if (clean.StartsWith("rsp_") || clean.StartsWith("rbp_") || clean.StartsWith("ebp_"))
                 clean = "local_" + clean.Substring(4);
             else if (clean.Contains("ptr"))
                 clean = "local_var" + (varIndex++);
             else if (clean == "eax" || clean == "rax")
                 clean = "iVar0";
+            else if (clean == "ecx" || clean == "rcx")
+                clean = "cVar";
+            else if (clean == "edx" || clean == "rdx")
+                clean = "dVar";
+            else if (clean == "ebx" || clean == "rbx")
+                clean = "bVar";
+            else if (clean == "esi" || clean == "rsi")
+                clean = "siVar";
+            else if (clean == "edi" || clean == "rdi")
+                clean = "diVar";
+            else if (clean == "ebp" || clean == "rbp")
+                clean = "bpVar";
+            else if (clean == "esp" || clean == "rsp")
+                clean = "spVar";
+            else if (clean == "r8" || clean == "r8d")
+                clean = "r8Var";
+            else if (clean == "r9" || clean == "r9d")
+                clean = "r9Var";
+            else if (clean == "r10" || clean == "r10d")
+                clean = "r10Var";
+            else if (clean == "r11" || clean == "r11d")
+                clean = "r11Var";
+            else if (clean == "r12" || clean == "r12d")
+                clean = "r12Var";
+            else if (clean == "r13" || clean == "r13d")
+                clean = "r13Var";
+            else if (clean == "r14" || clean == "r14d")
+                clean = "r14Var";
+            else if (clean == "r15" || clean == "r15d")
+                clean = "r15Var";
+            else if (clean.StartsWith("local_"))
+            {
+                // Preserve local_ prefix
+            }
             else
                 clean = "uVar" + (varIndex++);
+
+            if (string.IsNullOrEmpty(clean) || char.IsDigit(clean[0]))
+                clean = "var_" + clean;
 
             if (!declaredVars.ContainsKey(clean))
             {
@@ -1623,9 +1871,38 @@ public class DecompilerPipeService
             return clean;
         }
 
+        // Pre-scan for branch targets within this function
+        var targetAddresses = new HashSet<ulong>();
+        foreach (var item in funcLines)
+        {
+            string m = item.Instruction.ToUpperInvariant();
+            if (m.StartsWith("J"))
+            {
+                string op = item.Operands;
+                string cleanNum = op.Replace("SHORT", "").Replace("NEAR", "").Replace("PTR", "").Replace("0x", "").Trim().TrimEnd('h', 'H');
+                if (ulong.TryParse(cleanNum, System.Globalization.NumberStyles.HexNumber, null, out ulong tgtAddr))
+                {
+                    targetAddresses.Add(tgtAddr);
+                }
+            }
+        }
+
         for (int i = 0; i < funcLines.Count; i++)
         {
             var line = funcLines[i];
+            if (ulong.TryParse(line.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong lineAddr) &&
+                targetAddresses.Contains(lineAddr))
+            {
+                if (inConditionBlock)
+                {
+                    statements.Add("}");
+                    inConditionBlock = false;
+                }
+                string defLbl = $"loc_{lineAddr:X}";
+                statements.Add($"{defLbl}:;");
+                labelsDefined.Add(defLbl);
+            }
+
             string mnem = line.Instruction.ToUpperInvariant();
             string ops = line.Operands.Trim();
             string cmt = line.Comment.Trim();
@@ -1647,12 +1924,74 @@ public class DecompilerPipeService
                     targetName = cmt.Substring(cmt.IndexOf("->") + 2).Trim();
                     if (targetName.Contains("!")) targetName = targetName.Substring(targetName.IndexOf("!") + 1);
                 }
-                else if (cmt.Contains("Call sub_"))
+                else if (cmt.Contains("Call sub_") || cmt.Contains("sub_"))
                 {
                     int sIdx = cmt.IndexOf("sub_");
-                    targetName = cmt.Substring(sIdx).Split(' ')[0];
+                    targetName = cmt.Substring(sIdx).Split(new[] { ' ', ';', '\t', '[', ']' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                }
+                else if (targetName.Contains("[") && targetName.Contains("]"))
+                {
+                    int b1 = targetName.IndexOf('[');
+                    int b2 = targetName.IndexOf(']');
+                    string inner = targetName.Substring(b1 + 1, b2 - b1 - 1).Trim().Replace("0x", "").TrimEnd('h', 'H');
+                    if (ulong.TryParse(inner, System.Globalization.NumberStyles.HexNumber, null, out ulong callAddr))
+                    {
+                        if (model.IatMap != null && model.IatMap.TryGetValue(callAddr, out var api) && api != null)
+                        {
+                            targetName = api.Contains("!") ? api.Substring(api.IndexOf("!") + 1) : api;
+                        }
+                        else if (model.FunctionAddresses.Contains(callAddr))
+                        {
+                            targetName = (callAddr == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{callAddr:X16}" : $"sub_{callAddr:X8}");
+                        }
+                        else
+                        {
+                            targetName = (model.Is64Bit ? $"pfn_{callAddr:X16}" : $"pfn_{callAddr:X8}");
+                        }
+                    }
+                    else
+                    {
+                        string reg = (inner.IndexOf("ECX", StringComparison.OrdinalIgnoreCase) >= 0 || inner.IndexOf("RCX", StringComparison.OrdinalIgnoreCase) >= 0) ? "cVar" :
+                                     ((inner.IndexOf("EDX", StringComparison.OrdinalIgnoreCase) >= 0 || inner.IndexOf("RDX", StringComparison.OrdinalIgnoreCase) >= 0) ? "dVar" :
+                                     ((inner.IndexOf("EBX", StringComparison.OrdinalIgnoreCase) >= 0 || inner.IndexOf("RBX", StringComparison.OrdinalIgnoreCase) >= 0) ? "bVar" :
+                                     ((inner.IndexOf("ESI", StringComparison.OrdinalIgnoreCase) >= 0 || inner.IndexOf("RSI", StringComparison.OrdinalIgnoreCase) >= 0) ? "siVar" :
+                                     ((inner.IndexOf("EDI", StringComparison.OrdinalIgnoreCase) >= 0 || inner.IndexOf("RDI", StringComparison.OrdinalIgnoreCase) >= 0) ? "diVar" :
+                                     ((inner.IndexOf("R8", StringComparison.OrdinalIgnoreCase) >= 0) ? "r8Var" :
+                                     ((inner.IndexOf("R9", StringComparison.OrdinalIgnoreCase) >= 0) ? "r9Var" : "iVar0"))))));
+                        string pfnType = model.Is64Bit ? "__int64" : "int";
+                        targetName = $"(({pfnType} (*)()){reg})";
+                    }
+                }
+                else if (targetName.Equals("EAX", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RAX", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("ECX", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RCX", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("EDX", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RDX", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("EBX", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RBX", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("ESI", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RSI", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("EDI", StringComparison.OrdinalIgnoreCase) || targetName.Equals("RDI", StringComparison.OrdinalIgnoreCase) ||
+                         targetName.Equals("R8", StringComparison.OrdinalIgnoreCase) || targetName.Equals("R9", StringComparison.OrdinalIgnoreCase))
+                {
+                    string regVar = GetOrAllocVar(targetName, defaultIntType);
+                    string pfnType = model.Is64Bit ? "__int64" : "int";
+                    targetName = $"(({pfnType} (*)()){regVar})";
+                }
+                else
+                {
+                    if (targetName.StartsWith("FAR ", StringComparison.OrdinalIgnoreCase) || targetName.Contains(","))
+                    {
+                        string pfnType = model.Is64Bit ? "__int64" : "int";
+                        targetName = $"(({pfnType} (*)())0)";
+                    }
+                    else
+                    {
+                        string cleanNum = targetName.TrimEnd('h', 'H').Replace("0x", "").Trim();
+                        if (ulong.TryParse(cleanNum, System.Globalization.NumberStyles.HexNumber, null, out ulong targetAddr))
+                        {
+                            targetName = (targetAddr == model.EntryPoint) ? "main" : (model.Is64Bit ? $"sub_{targetAddr:X16}" : $"sub_{targetAddr:X8}");
+                        }
+                    }
                 }
 
+                targetName = targetName.Trim().TrimEnd(';');
                 string args = appliedType != null ? "pInstance" : (!string.IsNullOrEmpty(lastAssignedReg) ? lastAssignedReg : "");
                 statements.Add($"{targetName}({args});");
                 lastAssignedReg = "iVar0";
@@ -1660,7 +1999,7 @@ public class DecompilerPipeService
             }
 
             // 2. Return statement
-            if (mnem == "RET")
+            if (mnem == "RET" || mnem == "RETF")
             {
                 if (inConditionBlock)
                 {
@@ -1671,7 +2010,7 @@ public class DecompilerPipeService
                     ? lastAssignedReg
                     : "0";
                 statements.Add($"return {retVal};");
-                break;
+                continue;
             }
 
             // 3. String literal reference
@@ -1681,10 +2020,15 @@ public class DecompilerPipeService
                 int q2 = cmt.LastIndexOf('"');
                 if (q2 > q1)
                 {
-                    string strLit = cmt.Substring(q1, q2 - q1 + 1);
+                    string rawInner = cmt.Substring(q1 + 1, q2 - q1 - 1);
+                    string escapedInner = rawInner
+                        .Replace("\\", "\\\\")
+                        .Replace("\"", "\\\"")
+                        .Replace("\r", "\\r")
+                        .Replace("\n", "\\n");
                     string vName = "sVar" + (varIndex++);
                     declaredVars[vName] = "char*";
-                    statements.Add($"{vName} = {strLit};");
+                    statements.Add($"{vName} = \"{escapedInner}\";");
                     lastAssignedReg = vName;
                     continue;
                 }
@@ -1710,7 +2054,7 @@ public class DecompilerPipeService
                 if (parts.Length == 2)
                 {
                     string dst = parts[0].Trim();
-                    string src = parts[1].Trim();
+                    string src = SanitizeOperand(parts[1]);
 
                     // If custom struct applied and accessing pointer offset
                     if (appliedType != null && src.Contains("+") && src.Contains("0x"))
@@ -1745,8 +2089,8 @@ public class DecompilerPipeService
                         }
                     }
 
-                    string dstVar = GetOrAllocVar(dst, dst.StartsWith("R") ? "__int64" : "int");
-                    string srcVal = src.StartsWith("0x") || long.TryParse(src, out _) ? src : GetOrAllocVar(src, "int");
+                    string dstVar = GetOrAllocVar(dst, dst.StartsWith("R", StringComparison.OrdinalIgnoreCase) ? "__int64" : defaultIntType);
+                    string srcVal = src.StartsWith("0x") || long.TryParse(src, out _) ? src : GetOrAllocVar(src, defaultIntType);
                     statements.Add($"{dstVar} = {srcVal};");
                     lastAssignedReg = dstVar;
                     continue;
@@ -1759,23 +2103,25 @@ public class DecompilerPipeService
                 var parts = ops.Split(new[] { ',' }, 2);
                 if (parts.Length == 2)
                 {
-                    string dst = GetOrAllocVar(parts[0].Trim(), "int");
+                    string dst = GetOrAllocVar(parts[0].Trim(), defaultIntType);
+                    string src = SanitizeOperand(parts[1]);
+                    string srcVal = src.StartsWith("0x") || long.TryParse(src, out _) ? src : GetOrAllocVar(src, defaultIntType);
                     string op = mnem == "ADD" ? "+" : "-";
-                    statements.Add($"{dst} = {dst} {op} {parts[1].Trim()};");
+                    statements.Add($"{dst} = {dst} {op} {srcVal};");
                     lastAssignedReg = dst;
                     continue;
                 }
             }
             if (mnem == "INC")
             {
-                string dst = GetOrAllocVar(ops, "int");
+                string dst = GetOrAllocVar(ops, defaultIntType);
                 statements.Add($"{dst}++;");
                 lastAssignedReg = dst;
                 continue;
             }
             if (mnem == "DEC")
             {
-                string dst = GetOrAllocVar(ops, "int");
+                string dst = GetOrAllocVar(ops, defaultIntType);
                 statements.Add($"{dst}--;");
                 lastAssignedReg = dst;
                 continue;
@@ -1787,15 +2133,16 @@ public class DecompilerPipeService
                 var parts = ops.Split(new[] { ',' }, 2);
                 if (parts.Length == 2)
                 {
-                    string v1 = GetOrAllocVar(parts[0].Trim(), "int");
-                    string v2 = parts[1].Trim();
+                    string v1 = GetOrAllocVar(parts[0].Trim(), defaultIntType);
+                    string v2 = SanitizeOperand(parts[1]);
+                    string v2Val = v2.StartsWith("0x") || long.TryParse(v2, out _) ? v2 : GetOrAllocVar(v2, defaultIntType);
                     if (mnem == "TEST" && parts[0].Trim().Equals(parts[1].Trim(), StringComparison.OrdinalIgnoreCase))
                     {
                         lastComparison = $"{v1} != 0";
                     }
                     else
                     {
-                        lastComparison = $"{v1} == {v2}";
+                        lastComparison = $"{v1} == {v2Val}";
                     }
                 }
                 continue;
@@ -1816,6 +2163,22 @@ public class DecompilerPipeService
                     if (cond.Contains("!=")) cond = cond.Replace("!=", "==");
                     else if (cond.Contains("==")) cond = cond.Replace("==", "!=");
                 }
+                else if (mnem == "JL" || mnem == "JB")
+                {
+                    if (cond.Contains("==")) cond = cond.Replace("==", "<");
+                }
+                else if (mnem == "JG" || mnem == "JA")
+                {
+                    if (cond.Contains("==")) cond = cond.Replace("==", ">");
+                }
+                else if (mnem == "JLE" || mnem == "JBE")
+                {
+                    if (cond.Contains("==")) cond = cond.Replace("==", "<=");
+                }
+                else if (mnem == "JGE" || mnem == "JAE")
+                {
+                    if (cond.Contains("==")) cond = cond.Replace("==", ">=");
+                }
 
                 statements.Add($"if ({cond}) {{");
                 inConditionBlock = true;
@@ -1831,7 +2194,46 @@ public class DecompilerPipeService
                     statements.Add("}");
                     inConditionBlock = false;
                 }
-                statements.Add($"goto loc_{ops.Trim().Replace("0x", "")};");
+
+                if (cmt.Contains("->"))
+                {
+                    string targetName = cmt.Substring(cmt.IndexOf("->") + 2).Trim();
+                    if (targetName.Contains("!")) targetName = targetName.Substring(targetName.IndexOf("!") + 1);
+                    targetName = targetName.Trim().TrimEnd(';');
+                    string retCast = model.Is64Bit ? "__int64" : "int";
+                    statements.Add($"return ({retCast}){targetName}();");
+                    continue;
+                }
+                else if (ops.Contains("[") && ops.Contains("]"))
+                {
+                    int b1 = ops.IndexOf('[');
+                    int b2 = ops.IndexOf(']');
+                    string inner = ops.Substring(b1 + 1, b2 - b1 - 1).Trim().Replace("0x", "").TrimEnd('h', 'H');
+                    if (ulong.TryParse(inner, System.Globalization.NumberStyles.HexNumber, null, out ulong jmpAddr) &&
+                        model.IatMap != null && model.IatMap.TryGetValue(jmpAddr, out var api))
+                    {
+                        string targetName = api.Contains("!") ? api.Substring(api.IndexOf("!") + 1) : api;
+                        targetName = targetName.Trim().TrimEnd(';');
+                        string retCast = model.Is64Bit ? "__int64" : "int";
+                        statements.Add($"return ({retCast}){targetName}();");
+                        continue;
+                    }
+                }
+
+                string cleanNum = ops.Replace("SHORT", "").Replace("NEAR", "").Replace("PTR", "").Replace("0x", "").Trim().TrimEnd('h', 'H');
+                string lbl;
+                if (ulong.TryParse(cleanNum, System.Globalization.NumberStyles.HexNumber, null, out ulong jmpTarget))
+                {
+                    lbl = $"loc_{jmpTarget:X}";
+                }
+                else
+                {
+                    string cleanTargetName = new string(ops.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray()).Trim('_');
+                    while (cleanTargetName.Contains("__")) cleanTargetName = cleanTargetName.Replace("__", "_");
+                    lbl = $"loc_{cleanTargetName}";
+                }
+                labelsUsed.Add(lbl);
+                statements.Add($"goto {lbl};");
                 continue;
             }
         }
@@ -1842,15 +2244,24 @@ public class DecompilerPipeService
             inConditionBlock = false;
         }
 
+        foreach (var missingLbl in labelsUsed.Except(labelsDefined))
+        {
+            statements.Add($"{missingLbl}:;");
+        }
+
         // 4. Format Function Signature
         string retType = model.Is64Bit ? "__int64" : "int";
         if (functionName == "main")
         {
             sb.AppendLine("int main(int argc, char** argv)");
         }
-        else
+        else if (appliedType != null)
         {
             sb.AppendLine($"{retType} {functionName}({retType} a1, {retType} a2)");
+        }
+        else
+        {
+            sb.AppendLine($"{retType} {functionName}()");
         }
         sb.AppendLine("{");
 
@@ -1897,6 +2308,16 @@ public class DecompilerPipeService
         }
 
         sb.AppendLine("}");
+
+        if (functionName == "main")
+        {
+            sb.AppendLine();
+            sb.AppendLine("int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nShowCmd)");
+            sb.AppendLine("{");
+            sb.AppendLine("    return main(0, NULL);");
+            sb.AppendLine("}");
+        }
+
         return sb.ToString();
     }
 }
@@ -1905,15 +2326,25 @@ public static class ControlFlowGraphService
 {
     public static ControlFlowGraph BuildGraph(ProgramModel model, ulong functionAddress)
     {
+        string fnHex = model.Is64Bit ? $"sub_{functionAddress:X16}" : $"sub_{functionAddress:X8}";
         var cfg = new ControlFlowGraph
         {
             FunctionEntry = functionAddress,
-            FunctionName = model.RenamedSymbols.TryGetValue($"sub_{functionAddress:X8}", out var ren) ? ren : (functionAddress == model.EntryPoint ? "main" : $"sub_{functionAddress:X8}")
+            FunctionName = model.RenamedSymbols.TryGetValue(fnHex, out var ren) ? ren : (functionAddress == model.EntryPoint ? "main" : fnHex)
         };
 
         // 1. Collect instructions for function
         var instrs = new List<ListingItem>();
-        int idx = model.ListingLines.IndexOf(model.ListingLines.FirstOrDefault(l => l.Address.Equals($"{functionAddress:X8}", StringComparison.OrdinalIgnoreCase))!);
+        int idx = -1;
+        for (int i = 0; i < model.ListingLines.Count; i++)
+        {
+            if (ulong.TryParse(model.ListingLines[i].Address, System.Globalization.NumberStyles.HexNumber, null, out ulong la) && la == functionAddress)
+            {
+                idx = i;
+                break;
+            }
+        }
+
         if (idx >= 0)
         {
             for (int i = idx; i < model.ListingLines.Count && instrs.Count < 100; i++)
@@ -1933,7 +2364,15 @@ public static class ControlFlowGraphService
         else
         {
             PeLoaderService.DisassembleRange(model, functionAddress, 60);
-            idx = model.ListingLines.IndexOf(model.ListingLines.FirstOrDefault(l => l.Address.Equals($"{functionAddress:X8}", StringComparison.OrdinalIgnoreCase))!);
+            for (int i = 0; i < model.ListingLines.Count; i++)
+            {
+                if (ulong.TryParse(model.ListingLines[i].Address, System.Globalization.NumberStyles.HexNumber, null, out ulong la) && la == functionAddress)
+                {
+                    idx = i;
+                    break;
+                }
+            }
+
             if (idx >= 0)
             {
                 for (int i = idx; i < model.ListingLines.Count && instrs.Count < 100; i++)
@@ -2001,7 +2440,7 @@ public static class ControlFlowGraphService
                 {
                     Id = blockId++,
                     StartAddress = addr,
-                    Label = (addr == functionAddress) ? $"{cfg.FunctionName} (Entry)" : $"loc_{addr:X8}",
+                    Label = (addr == functionAddress) ? $"{cfg.FunctionName} (Entry)" : $"loc_{addr:X}",
                     IsEntryBlock = (addr == functionAddress)
                 };
             }
@@ -2403,7 +2842,7 @@ public static class CallTreeService
         {
             var callerGroups = refs
                 .Where(r => r.RefType == "CALL" || r.RefType == "JUMP")
-                .GroupBy(r => !string.IsNullOrEmpty(r.FunctionContext) ? r.FunctionContext : $"sub_{r.FromAddress:X8}");
+                .GroupBy(r => !string.IsNullOrEmpty(r.FunctionContext) ? r.FunctionContext : $"sub_{(model.Is64Bit ? r.FromAddress.ToString("X16") : r.FromAddress.ToString("X8"))}");
 
             foreach (var group in callerGroups)
             {
@@ -2499,16 +2938,21 @@ public static class CallTreeService
     public static List<ListingItem> GetFunctionInstructions(ProgramModel model, ulong funcAddr, string funcName)
     {
         var result = new List<ListingItem>();
-        string addrHex = $"{funcAddr:X8}";
         bool recording = false;
+
+        bool MatchesHeader(ListingItem l)
+        {
+            if (ulong.TryParse(l.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong la) && la == funcAddr) return true;
+            if (!string.IsNullOrEmpty(funcName) && l.FunctionName.Equals(funcName, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
 
         foreach (var line in model.ListingLines)
         {
             if (line.IsFunctionHeader)
             {
                 if (recording) break;
-                if (line.Address.Equals(addrHex, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(funcName) && line.FunctionName.Equals(funcName, StringComparison.OrdinalIgnoreCase)))
+                if (MatchesHeader(line))
                 {
                     recording = true;
                     continue;
@@ -2534,7 +2978,7 @@ public static class CallTreeService
                 if (line.IsFunctionHeader)
                 {
                     if (recording) break;
-                    if (line.Address.Equals(addrHex, StringComparison.OrdinalIgnoreCase))
+                    if (MatchesHeader(line))
                     {
                         recording = true;
                         continue;
@@ -3295,16 +3739,21 @@ public static class MemoryMapService
         long delta = (long)newImageBase - (long)model.ImageBase;
         if (delta == 0) return;
 
-        log?.Invoke($"[Rebase] Rebasing program from 0x{model.ImageBase:X8} to 0x{newImageBase:X8} (Delta: {(delta >= 0 ? "+" : "")}0x{delta:X})");
+        string oldBaseHex = model.Is64Bit ? $"0x{model.ImageBase:X16}" : $"0x{model.ImageBase:X8}";
+        string newBaseHex = model.Is64Bit ? $"0x{newImageBase:X16}" : $"0x{newImageBase:X8}";
+        log?.Invoke($"[Rebase] Rebasing program from {oldBaseHex} to {newBaseHex} (Delta: {(delta >= 0 ? "+" : "")}0x{delta:X})");
 
         model.ImageBase = newImageBase;
         model.EntryPoint = (ulong)((long)model.EntryPoint + delta);
+
+        string FormatShifted(ulong addr) => model.Is64Bit ? $"{(ulong)((long)addr + delta):X16}" : $"{(ulong)((long)addr + delta):X8}";
 
         // 1. Shift Sections
         foreach (var sec in model.Sections)
         {
             sec.StartAddress = (ulong)((long)sec.StartAddress + delta);
             sec.EndAddress = (ulong)((long)sec.EndAddress + delta);
+            sec.AddressRange = model.Is64Bit ? $"{sec.StartAddress:X16} - {sec.EndAddress:X16}" : $"{sec.StartAddress:X8} - {sec.EndAddress:X8}";
         }
 
         // 2. Shift ProgramTreeNodes
@@ -3320,7 +3769,7 @@ public static class MemoryMapService
         {
             if (ulong.TryParse(item.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong oldAddr))
             {
-                item.Address = $"{(ulong)((long)oldAddr + delta):X8}";
+                item.Address = FormatShifted(oldAddr);
             }
         }
 
@@ -3329,7 +3778,7 @@ public static class MemoryMapService
         {
             if (ulong.TryParse(row.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong oldAddr))
             {
-                row.Address = $"{(ulong)((long)oldAddr + delta):X8}";
+                row.Address = FormatShifted(oldAddr);
             }
         }
 
@@ -3346,7 +3795,7 @@ public static class MemoryMapService
         {
             if (ulong.TryParse(node.Address, System.Globalization.NumberStyles.HexNumber, null, out ulong oldAddr))
             {
-                node.Address = $"{(ulong)((long)oldAddr + delta):X8}";
+                node.Address = FormatShifted(oldAddr);
             }
             foreach (var child in node.Children) ShiftSymbolNode(child);
         }
@@ -3370,6 +3819,19 @@ public static class MemoryMapService
             newXrefs[newKey] = kvp.Value;
         }
         model.XRefs = newXrefs;
+
+        // 9. Shift StringMap, IatMap, and PatchedBytes
+        var newStrings = new Dictionary<ulong, string>();
+        foreach (var (k, v) in model.StringMap) newStrings[(ulong)((long)k + delta)] = v;
+        model.StringMap = newStrings;
+
+        var newIat = new Dictionary<ulong, string>();
+        foreach (var (k, v) in model.IatMap) newIat[(ulong)((long)k + delta)] = v;
+        model.IatMap = newIat;
+
+        var newPatched = new Dictionary<ulong, byte>();
+        foreach (var (k, v) in model.PatchedBytes) newPatched[(ulong)((long)k + delta)] = v;
+        model.PatchedBytes = newPatched;
 
         log?.Invoke("[Rebase] Rebase completed. All addresses, memory sections, and references shifted.");
     }
@@ -3522,7 +3984,7 @@ public class CParseResult
 
 public static class CParserService
 {
-    public static CParseResult ParseCSource(string cSource)
+    public static CParseResult ParseCSource(string cSource, bool is64Bit = true)
     {
         var result = new CParseResult();
         if (string.IsNullOrWhiteSpace(cSource)) return result;
@@ -3654,13 +4116,13 @@ public static class CParserService
                 bool isPtr = typeToken.EndsWith("*") || nameToken.StartsWith("*");
                 nameToken = nameToken.TrimStart('*');
 
-                int unitSize = isPtr ? 8 : GetTypeSize(typeToken);
+                int unitSize = isPtr ? (is64Bit ? 8 : 4) : GetTypeSize(typeToken, is64Bit);
                 int totalSize = unitSize * arrayCount;
 
                 // Natural alignment for structs (except unions)
                 if (!isUnion)
                 {
-                    int align = Math.Min(unitSize, 8);
+                    int align = Math.Min(unitSize, is64Bit ? 8 : 4);
                     if (align > 1 && (currentOffset % align) != 0)
                     {
                         currentOffset += (align - (currentOffset % align));
@@ -3704,11 +4166,11 @@ public static class CParserService
         return result;
     }
 
-    public static int GetTypeSize(string type)
+    public static int GetTypeSize(string type, bool is64Bit = true)
     {
         type = type.Trim().ToLowerInvariant();
         if (type.EndsWith("*") || type.Contains("ptr") || type == "handle" || type == "hwnd" || type == "pvoid" || type == "lpvoid" || type == "size_t" || type == "uintptr_t" || type == "intptr_t")
-            return 8;
+            return is64Bit ? 8 : 4;
         if (type.Contains("int64") || type == "long long" || type == "unsigned long long" || type == "qword" || type == "uint64_t" || type == "int64_t" || type == "double")
             return 8;
         if (type.Contains("int") || type == "long" || type == "unsigned long" || type == "dword" || type == "uint32_t" || type == "int32_t" || type == "float" || type == "bool" || type == "boolean")
@@ -4429,7 +4891,8 @@ public static class FlowArrowService
                     item.FallthroughOverrideAddress = overrideAddr;
                     if (overrideAddr.HasValue)
                     {
-                        item.FallthroughText = $"[Fallthrough -> 0x{overrideAddr.Value:X8}]";
+                        string ftHex = program.Is64Bit ? $"0x{overrideAddr.Value:X16}" : $"0x{overrideAddr.Value:X8}";
+                        item.FallthroughText = $"[Fallthrough -> {ftHex}]";
                     }
                     else
                     {
